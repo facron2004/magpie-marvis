@@ -1,3 +1,5 @@
+import { costFromCatalog } from "./marvis/prices.mjs"
+
 // 共享上下文 —— 所有钩子都读这一份
 //
 // 这个插件只服务一个站点：腾讯 Marvis（应用宝 AI 助手）。
@@ -103,7 +105,7 @@ const TABLE = [
   //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
 
   // ── DeepSeek ────────────────────────────────────────────────
-  ["main-auto", "deepseek-v4-1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["main-auto", "deepseek-v4-1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
   // ⚠ 2026-11-13 实测：`deepseek-v4-pro-external` 回的是 `deepseek-v4-1-flash-261017`，
   //   不是名字暗示的 pro —— 显示名跟着实际值走，并加后缀与上面的 main-auto 区分。
   //   留这条的理由：auto 家族（main-auto / file-auto / computer-auto / browser-auto）
@@ -117,16 +119,37 @@ const TABLE = [
   // ⚠ 2026-11-15：后缀**必须是纯 ASCII、不能有空格与全角括号**（此前用的是 ` (防降级)`）。
   //   用户实测在 VS Code Copilot 里选它会在回复阶段一直卡住（DSH 下同一条正常，见 issue #15）——
   //   模型名带空格/中文在客户端那一层会被拿去做 header 或 URL 处理，非 ASCII 会出问题。
-  ["deepseek-v4-pro-external", "deepseek-v4-1-flash-261017-antidowngrade", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
-  ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true }],
+  ["deepseek-v4-pro-external", "deepseek-v4-1-flash-261017-antidowngrade", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
+  ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true, catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
 
   // ── 其他厂商 ─────────────────────────────────────────────────
-  ["hy3-preview-agent-real", "hy3", 1_000_000, { reasoning: true, tools: true }],
-  ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true }],
+  ["hy3-preview-agent-real", "hy3", 1_000_000, { reasoning: true, tools: true, catalog: ["hy3"] }],
+  ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-sonnet-4-6", "claude-sonnet-4-6"] }],
+  ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-opus-4-6", "claude-opus-4-6"] }],
+  ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["openai/gpt-5.4", "gpt-5.4"] }],
+  ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true, catalog: ["HY-Vision-2.0-instruct", "hunyuan-turbos-vision"] }],
 ]
+
+function costOf(cap) {
+  return Array.isArray(cap.catalog) ? costFromCatalog(cap.catalog) : null
+}
+
+function configCost(price) {
+  return {
+    input: price.input,
+    output: price.output,
+    cache_read: price.cacheRead,
+    cache_write: price.cacheWrite,
+  }
+}
+
+function runtimeCost(price) {
+  return {
+    input: price.input,
+    output: price.output,
+    cache: { read: price.cacheRead, write: price.cacheWrite },
+  }
+}
 
 /**
  * 旧版存量的模型 ID 别名。
@@ -316,6 +339,7 @@ export function staticModels() {
       tool_call: Boolean(cap.tools),
       reasoning: Boolean(cap.reasoning),
       ...(cap.reasoning && cap.efforts ? { variants: variantsOf(cap.efforts) } : {}),
+      ...(costOf(cap) ? { cost: configCost(costOf(cap)) } : {}),
       limit: { context, output: DEFAULT_OUTPUT },
       ...(cap.search ? { searches: true } : {}),
     }
@@ -358,6 +382,7 @@ export function providerModels() {
         output: { text: true },
       },
       ...(cap.reasoning && cap.efforts ? { variants: variantsOf(cap.efforts) } : {}),
+      ...(costOf(cap) ? { cost: runtimeCost(costOf(cap)) } : {}),
       limit: { context, output: DEFAULT_OUTPUT },
       ...(cap.search ? { searches: true } : {}),
     }

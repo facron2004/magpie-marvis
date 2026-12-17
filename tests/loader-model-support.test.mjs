@@ -260,7 +260,7 @@ test("发给上游的 UA 必须是 Marvis agent 自己的那个（三形状都�
   }
 })
 
-test("4100404 风控 → 503 risk_blocked，文案指向 Beacon 现签而不是换出口", async () => {
+test("4100404 风控 → 503 risk_blocked，文案要说清「换账号没用、可能是设备/出口」", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 4100404, msg: "客户端通用错误:请求被风控拦截" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
@@ -268,7 +268,7 @@ test("4100404 风控 → 503 risk_blocked，文案指向 Beacon 现签而不是�
     assert.equal(res.status, 503, "风控是可重试语义，交给宿主重试")
     const out = await res.json()
     assert.equal(out.error.code, "risk_blocked")
-    assert.match(out.error.message, /beacon_wrapper\.dll/, "要告诉用户缺的是官方 SDK，不是出口")
+    assert.match(out.error.message, /beacon_wrapper\.dll/, "要说清缺的是 Beacon 现签，不是出口")
     assert.match(out.error.message, /换账号没用/, "否则用户只会不停地换号")
   } finally {
     s.restore()
@@ -329,7 +329,7 @@ test("system prompt 命中 DSH 标识句 + 上游 403 → 改判成可读的 con
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 403)
+    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
     const out = await res.json()
     assert.equal(out.error.code, "content_filtered", "命中标识句时要给出能指路的错误码")
     assert.match(out.error.message, /QQ 群 451129479/, "要给出拿修复方法的入口")
@@ -347,7 +347,7 @@ test("任何 403「非法请求」都给 content_filtered —— 不再按指纹
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 403)
+    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
     const out = await res.json()
     assert.equal(out.error?.code, "content_filtered", "普通 system prompt + 403 非法请求也要指路")
     assert.match(out.error.message, /QQ 群 451129479/)
@@ -523,7 +523,7 @@ test("中文身份句：实测原样就 200 ⇒ 白名单里没有它，一个�
       "你是一个由 DeepSeek Harness 驱动的 AI 智能体。",
       "2026-11-17 复测：中文原句直接 200，不改写（改了反而让前缀无谓变化、缓存失效）",
     )
-    assert.equal(res.status, 403)
+    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
     assert.equal((await res.json()).error.code, "content_filtered", "中文写法不许退化成原始 403")
   } finally {
     s.restore()
@@ -574,14 +574,14 @@ test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次兜底）")
+    assert.equal(s.calls.length, 3, "被拦之后换兜底首行，再把这一版重打一次（偶发 403）")
     const retried = JSON.parse(s.calls[1].init.body)
     assert.equal(
       retried.messages[0].content,
       "You are Marvis, Tencent's AI assistant.\nExtra line stays.",
       "兜底句不含任何 agent 产品名；第二行原样保留",
     )
-    assert.equal(res.status, 403)
+    assert.equal(res.status, 503, "重试仍被拦时按可重试故障返回，DSH 不会停任务")
     assert.equal((await res.json()).error.code, "content_filtered", "两次都被拦时才给诊断")
   } finally {
     s.restore()
@@ -636,8 +636,8 @@ test("403 时首行已经是用户那句 → 不重试（只打一次）", async
     body.messages = [{ role: "system", content: "You are Marvis, Tencent's AI assistant." }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "首行已经是那句了，重试也一样被拦，不再白打一次")
+    assert.equal(res.status, 503, "重试仍被拦时按可重试故障返回，DSH 不会停任务")
+    assert.equal(s.calls.length, 2, "首行已经是兜底句，不再改写，但偶发 403 要原样再打一次")
   } finally {
     s.restore()
   }
@@ -649,7 +649,7 @@ test("两个开关都关 → 403 不重试、不改写（一个字节都不改�
     const req = requestFor("deepseek-v4-1-flash-261017")
     const res = await (await loaderOf({}, { first_line_fallback: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 1)
-    assert.equal(res.status, 403)
+    assert.equal(res.status, 503, "开关关掉也不回 403，否则 DSH 停任务")
   } finally {
     s.restore()
   }

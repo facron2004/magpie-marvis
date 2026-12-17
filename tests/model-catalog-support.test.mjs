@@ -239,3 +239,36 @@ test("expectedServedModel：剥掉我们加的显示后缀，未知槽位原样�
   assert.equal(expectedServedModel("hy3-preview-agent"), "deepseek-v4-flash-ga-260731", "真实模型名原样保留")
   assert.equal(expectedServedModel("not-a-slot"), "not-a-slot")
 })
+
+test("计费价从 magpie 的 models.json 取，不写死在插件里", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const { resetCatalogCache } = await import("../src/marvis/prices.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "marvis-prices-"))
+  const file = join(dir, "models.json")
+  writeFileSync(file, JSON.stringify({
+    deepseek: { models: { "deepseek-v4-flash": { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } } } },
+    reseller: { models: { "deepseek-v4-flash": { cost: { input: 9, output: 9, cache_read: 1 } } } },
+    anthropic: { models: { "claude-opus-4-6": { cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 } } } },
+    openai: { models: { "gpt-5.4": { cost: { input: 2.5, output: 15, cache_read: 0.25 } } } },
+  }))
+  const prev = process.env.MAGPIE_MODELS
+  process.env.MAGPIE_MODELS = file
+  resetCatalogCache()
+  try {
+    const models = staticModels()
+    const runtime = providerModels()
+    assert.equal(models["deepseek-v4-1-flash-261017"].cost.input, 0.15, "同名时用原厂 deepseek，不用更贵的镜像")
+    assert.equal(models["deepseek-v4-1-flash-261017"].cost.cache_read, 0.003)
+    assert.equal(models["claude-opus-4-6"].cost.output, 25)
+    assert.equal(models["gpt-5.4-2026-03-05"].cost.input, 2.5)
+    assert.equal(models["HY-Vision-2.0-instruct"].cost, undefined, "目录里没有的模型不计价，不编一个价")
+    assert.equal(runtime["deepseek-v4-1-flash-261017"].cost.cache.read, 0.003)
+    assert.equal(runtime["claude-opus-4-6"].cost.cache.write, 6.25)
+  } finally {
+    if (prev === undefined) delete process.env.MAGPIE_MODELS
+    else process.env.MAGPIE_MODELS = prev
+    resetCatalogCache()
+  }
+})

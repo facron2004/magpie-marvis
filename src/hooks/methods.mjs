@@ -26,6 +26,7 @@
 import { PROVIDER, LOGIN_TYPE } from "../context.mjs"
 import { authorizeUrl, parseCallback, deviceGuid, pastedInputOf, stateOf, extractCode } from "../marvis/login.mjs"
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../marvis/device.mjs"
+import { sdkDeviceGuid } from "../marvis/fingerprint.mjs"
 import { openIsolatedLogin, findBrowser } from "../marvis/browser.mjs"
 import { resolveAccount } from "../account-name.mjs"
 import { importFromDesktop, desktopAvailable } from "../marvis/desktop.mjs"
@@ -123,8 +124,11 @@ function oauthLogin(loginType, label, instructions) {  return {
     type: "oauth",
     label,
     async authorize() {
-      // ⚠ 每个账号一个独立 guid，而不是共用本机 svid —— 否则新号登录会把旧号顶掉
-      const guid = newDeviceGuid()
+      // ⚠ 用 **Beacon SDK 当前这台设备** 的 guid，而不是随机生成：
+      //   票据是这张设备签的，上游按「设备 + 账号」校验。
+      //   登录用别的 guid → 会话与出票设备对不上 → 403 风控 / 401 登录态过期
+      //   （2026-12-17 实测）。取不到 SDK 设备时才退回随机 guid。
+      const guid = sdkDeviceGuid() || newDeviceGuid()
       const url = authorizeUrl(loginType, guid)
       // 用 QQ/微信 回传的 state 关联这次登录与 guid（WX 的 state 本身就是 guid）
       const state = stateOfUrl(url) || guid
@@ -201,7 +205,7 @@ function manualPasteLogin(loginType, label, instructions) {
     type: "oauth",
     label,
     async authorize() {
-      const guid = newDeviceGuid()
+      const guid = sdkDeviceGuid() || newDeviceGuid()
       const url = authorizeUrl(loginType, guid)
       pendingManual.remember(stateOfUrl(url) || guid, guid)
       return {

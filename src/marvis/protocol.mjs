@@ -1,14 +1,22 @@
 // Marvis 上游协议 —— 请求头与签名
 //
-// 两个上游，两套鉴权，**不能混**：
-//   /v1/chat/completions  模型网关 → 只要 Ual-Access-Openid/Access-Token/Login-Type/Guid
-//                                       + Ual-Access-MarvisExt（uskey 指纹）。**不要**签名。
+// 两个上游，两套鉴权，**不要混**：
+//   /v1/chat/completions  模型网关 → Ual-Access-Openid/Access-Token/Login-Type/Guid
+//                                       + Ual-Access-MarvisExt（uskey 指纹）。不要签名。
 //   /v3/*                 业务接口 → 要 md5(query + timestamp + accessKey + nonce) 签名。
 //
-// 把签名头加到模型网关上是**错**的：会从 403 风控变成 401 登录态过期（实测）。
+// 模型网关的 UA 必须是 `AsyncOpenAI/Python 2.32.0`（Marvis agent 自己的）。
+// 换成浏览器 UA 或 magpie 自己的 UA 都可能被 4100404 风控拦下。
 //
-// ⚠ 模型网关的 UA 必须是 `AsyncOpenAI/Python 2.32.0`（Marvis agent 自己的）。
-//   换成浏览器 UA 或 magpie 自己的 UA 都会被风控拦（4100404）。
+// 重点（2026-11-17 之后）：uskey 不是随机串，必须按本次请求的 bus_info 用 Beacon SDK 现算：
+//   marvisAgentTag=main
+//   &marvisConversationID=conv_<32hex>
+//   &marvisResponseID=resp_<32hex>
+//   &marvisScene=agent_chat
+//   &model=<槽位名>
+//   &nonce=<uuid>
+//   &originOpenID=<openid>
+// 这套值同时写进 Marvis-* 请求头和 Ual-Access-MarvisExt.uskey 的生成上下文。
 
 import { createHash, randomUUID } from "node:crypto"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, BASE } from "../context.mjs"
@@ -19,19 +27,22 @@ function hex32() {
 }
 
 /**
- * 本次请求的 Marvis 上下文。uskey 的 bus_info 和 Marvis-* 头必须用同一份 id。
+ * 本次请求的 Marvis 上下文。
  *
- * @param {{ openid?: string, loginType?: string }} acct
- * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, nonce?: string }} [opts]
+ * 每次调用都生成新的 conv / resp / nonce；同一请求内 busInfo 与后续请求头共用这一份，
+ * 不能中途再生成第二套，否则 uskey 与头对不上。
+ *
+ * @param {{ openid?: string }} acct
+ * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, nonce?: string, loginType?: string }} [opts]
  */
 export function requestIdentity(acct, opts = {}) {
-  const agentTag = opts.agentTag || "main"
-  const scene = opts.scene || "agent_chat"
+  const agentTag = opts.agentTag || process.env.MARVIS_AGENT_TAG || "main"
+  const scene = opts.scene || process.env.MARVIS_SCENE || "agent_chat"
   const model = opts.model || "main-auto"
   const conversationId = opts.conversationId || `conv_${hex32()}`
   const responseId = opts.responseId || `resp_${hex32()}`
   const nonce = opts.nonce || randomUUID()
-  const loginType = String(opts.loginType || acct?.loginType || "1")
+  const loginType = String(opts.loginType || acct?.loginType || process.env.MARVIS_LOGIN_TYPE || "2")
   const busInfo = [
     `marvisAgentTag=${agentTag}`,
     `marvisConversationID=${conversationId}`,
@@ -45,35 +56,47 @@ export function requestIdentity(acct, opts = {}) {
 }
 
 /**
- * 模型网关要求的 `Ual-Access-MarvisExt`。uskey 按 bus_info 现签。
+ * 模型网关要求的 `Ual-Access-MarvisExt` 值。
  *
- * @param {{ guid?: string, openid?: string, clientVersion?: string, loginType?: string }} acct
+ * 字段顺序照抄官方客户端：qimei36 / osVersion / guid / uskey / nonce / reqScene / taskType /
+ * clientVersion / clientPlatform / clientPlatformVersion / subScene / isIoa。
+ * JSON 必须紧凑（不能有空格）；服务端按原文字符串校验。
+ *
+ * @param {{ guid?: string, clientVersion?: string }} acct
  * @param {{ busInfo: string, nonce: string, loginType?: string }} identity
  * @returns {Promise<string>}
  */
 export async function marvisExt(acct, identity) {
   const uskey = await uskeyOf(acct, identity)
-  const qimei = qimei36()
-  return JSON.stringify({
+  const qimei = qimei36({
+    guid: acct?.guid ?? "",
+    login_openid: acct?.openid ?? "",
+    login_type: identity?.loginType ?? "6",
+  })
+
+  const ext = {
     ...(qimei ? { qimei36: qimei } : {}),
-    osVersion: process.env.MARVIS_OS_VERSION || "Windows-10-10.0.26100",
-    guid: acct.guid ?? "",
+    osVersion: process.env.MARVIS_OS_VERSION || "Windows-10-10.0.26200",
+    guid: acct?.guid ?? "",
     uskey,
     nonce: identity.nonce,
     reqScene: 1,
     taskType: "user",
-    clientVersion: acct.clientVersion || process.env.MARVIS_CLIENT_VERSION || "1.60.3400.795",
-    clientPlatform: "Windows",
-    clientPlatformVersion: process.env.MARVIS_CLIENT_PLATFORM_VERSION || "1.60.3400.35",
+    clientVersion: process.env.MARVIS_CLIENT_VERSION || "1.60.3800.92",
+    clientPlatform: process.env.MARVIS_CLIENT_PLATFORM || "Windows",
+    clientPlatformVersion: process.env.MARVIS_CLIENT_PLATFORM_VERSION || "1.60.3800.92",
     isIoa: false,
-  })
+  }
+  const subScene = process.env.MARVIS_SUB_SCENE
+  if (subScene) ext.subScene = subScene
+  return JSON.stringify(ext)
 }
 
 /**
  * 模型网关的完整请求头。
  *
- * @param {{ openid: string, accessToken: string, guid: string, loginType?: string }} acct
- * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string }} [opts]
+ * @param {{ openid: string, accessToken: string, guid: string, loginType?: string, clientVersion?: string }} acct
+ * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, nonce?: string }} [opts]
  * @returns {Promise<Record<string, string>>}
  */
 export async function llmHeaders(acct, opts = {}) {
@@ -113,9 +136,8 @@ export async function llmHeaders(acct, opts = {}) {
 /**
  * `/v3/*` 业务接口的签名。
  *
- * 逆向自 Marvis 主进程：`md5(query + timestamp + accessKey + nonce)`，
+ * 逆向自 Marvis 主进程：md5(query + timestamp + accessKey + nonce)，
  * accessKey 硬编码在渲染层（`fpzkeTlcGLVP37qiOWd29MyaOqaJYxMi`）。
- * 实测重放真实请求返回 200。
  *
  * @param {string} query 签名原文 —— GET 是查询串（不含 `?`），POST 是 JSON body
  * @param {string} timestamp 毫秒时间戳

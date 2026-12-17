@@ -44,7 +44,7 @@ export async function desktopAvailable() {
  */
 function findPids() {
   const pids = []
-  for (const name of ["Marvis.exe", "MarvisAgent.exe"]) {
+  for (const name of ["Marvis.exe", "MarvisAgent.exe", "MarvisHost.exe", "MarvisSvr.exe"]) {
     try {
       const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], {
         encoding: "utf8",

@@ -190,18 +190,22 @@ test("refresh 走串行锁（成对轮换的 token 不能被并发打掉）", ()
   assert.match(source, /metadata: \{ \.\.\.meta/)
 })
 
-test("native 目录若放了 DLL，出票入口必须齐全", () => {
-  // 二进制不随仓库分发。目录里只有桥源码时跳过；放了 DLL 就必须有桥或 napi。
+test("native 目录若存在则出票文件必须齐全（缺一个就静默返回 null）", () => {
+  // ⚠ 这些二进制是**可选增强**，不随仓库分发（平台相关、体积大）。
+  //   目录不存在时直接跳过 —— 不能因为没装它就判测试失败。
+  //
+  // 出票有两条等价通道，二选一即可：
+  //   ① beacon_napi.node（Node 插件版客户端带的那套）
+  //   ② beacon_shim.dll + beacon_wrapper.dll（官方 Windows 客户端只有 DLL，靠 C 桥调用）
+  // 两种都需要 qimei.dll / beacon_sdk.dll 作为兄弟依赖。
   const dir = fileURLToPath(new URL("../native", import.meta.url))
   if (!existsSync(dir)) return
-  const hasDll = ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"].some((f) => existsSync(join(dir, f)))
-  if (!hasDll) return
   for (const f of ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"]) {
-    assert.ok(existsSync(join(dir, f)), `native/${f} 必须齐全`)
+    assert.ok(existsSync(join(dir, f)), `native/${f} 必须齐全（else getUskey() 静默返回 null）`)
   }
   assert.ok(
     existsSync(join(dir, "beacon_napi.node")) || existsSync(join(dir, "beacon_shim.dll")),
-    "native/ 至少要有 beacon_napi.node 或 beacon_shim.dll",
+    "native/ 至少要有 beacon_napi.node 或 beacon_shim.dll 之一（出票入口）",
   )
 })
 
