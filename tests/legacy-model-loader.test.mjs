@@ -1,3 +1,5 @@
+// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
+process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // tests/legacy-model-loader.test.mjs —— 旧真实槽位必须继续出网（0.2.21 allowlist 误伤回归锁）
 //
 // 事故现场：0.2.21 的 loader 用 TABLE allowlist 拦模型。TABLE 是**对外展示目录**，

@@ -1,3 +1,5 @@
+// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
+process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // tests/model-alias.test.mjs —— 旧数字模型 ID 的兼容映射
 //
 // 0.2.x 的 config.models 是数组，magpie 持久化成下标 "0"…"7"；

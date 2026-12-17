@@ -12,6 +12,14 @@
 import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ticketSource } from "../marvis/fingerprint.mjs"
+import {
+  deviceCooldownRemainingMs,
+  accountCooldownRemainingMs,
+  noteDeviceRisk,
+  noteAccountAuth,
+  clearCooldown,
+  minutesLeft,
+} from "../marvis/cooldown.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 
@@ -397,6 +405,9 @@ export function loaderHook(input, options = {}) {
         const firstLine = firstLineOption(input, options)
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
+        // ⚠ 账号在冷却期（撞过风控 / 登录失效）→ **不出网**，直接告诉上层换账号。
+        //   不跳过的话，每次请求都去打这个账号，风控窗口只会越拖越长（实测 12 次/分钟的
+        //   重试能把账号压死一整天）。冷却状态存在临时目录，进程重启也还在。
         // 非补全请求（/models 之类）原样放行 —— 上游没有这个端点，交给上层兜底。
         // 三种补全协议都要进来：/chat/completions、/messages（Anthropic）、/responses，
         // 否则那两种协议下「每个请求都改写首行」等于空操作（issue #62）。
@@ -647,6 +658,34 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
+        // ⚠ ① 设备级冷却：这台电脑的 Marvis 设备指纹被上游判了风控。
+        //   风控是**按设备**的（同一台设备的所有账号一起进，换账号绕不过去），
+        //   所以冷却期间**所有账号都不出网** —— 继续打只会把窗口拖得更长。
+        const devCoolMs = deviceCooldownRemainingMs(creds.guid)
+        if (devCoolMs > 0) {
+          // 503 = 可重试：DSH 会退避后重试（403 会让它直接停任务）。
+          // 期间**不出网**，所以重试不会碰上游、不会延长风控窗口。
+          return errorResponse(
+            503,
+            "device_cooling",
+            `腾讯 Marvis TENCENT: 本机 Marvis 设备处于上游风控冷却期（约 ${minutesLeft(devCoolMs)} 分钟后自动恢复）——` +
+              `风控是按设备判的，换账号也绕不过去，所以期间不再出网（继续打会延长风控窗口）。` +
+              `这期间可以用别的供应商（raccoon / doubao / workbuddy 等），到点后插件会自动恢复。`,
+            { "Retry-After": String(Math.max(30, Math.ceil(devCoolMs / 1000))) },
+          )
+        }
+        // ⚠ ② 账号级跳过：这个账号登录态刚失效，别每次请求都白花一次上游尝试。
+        const acctCoolMs = accountCooldownRemainingMs(PROVIDER, creds.openid)
+        if (acctCoolMs > 0) {
+          return errorResponse(
+            401,
+            "account_cooling",
+            `腾讯 Marvis TENCENT: 该账号登录态已失效，已跳过（约 ${minutesLeft(acctCoolMs)} 分钟后重试）。` +
+              `期间不再出网打它；可在设置里重新登录，或改用别的账号/供应商。`,
+            { "X-Magpie-Sign-In": "expired" },
+          )
+        }
+
         let response
         try {
           response = await callUpstream(body)
@@ -657,7 +696,10 @@ export function loaderHook(input, options = {}) {
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
-        if (response.ok) return normalizeStreaming(response)
+        if (response.ok) {
+          clearCooldown(PROVIDER, creds.openid, creds.guid)
+          return normalizeStreaming(response)
+        }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
         let text = ""
@@ -668,6 +710,7 @@ export function loaderHook(input, options = {}) {
         }
 
         if (AUTH_EXPIRED.test(text) || response.status === 401) {
+          noteAccountAuth(PROVIDER, creds.openid)
           return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
             "X-Magpie-Sign-In": "expired",
           })
@@ -680,9 +723,9 @@ export function loaderHook(input, options = {}) {
           const src = ticketSource()
           const signed = src === "napi" || src === "shim"
           const message = signed
-            ? "上游风控拦截（账号侧）：uskey 已由官方 Beacon SDK 按本次请求上下文现签，"
+            ? "上游风控拦截（设备/账号侧）：uskey 已由官方 Beacon SDK（native/ 里的 beacon_wrapper.dll / beacon_napi.node）按本次请求上下文现签，"
               + "设备 guid / openid / login_type 都与账号一致，仍被 4100404 拦下 —— "
-              + "这是上游对该账号的风控（疑似「异常调用」限流），不是插件配置问题，改插件无效。"
+              + "这是上游对这台设备（或该账号）的风控，不是插件配置问题，改插件无效，换账号没用。"
               + "处理：① 等风控窗口过去后重试；② 临时把该模型路由到别的供应商；"
               + "③ 若长期不恢复，在 Marvis 客户端「头像 → 问题反馈」里申诉。"
               + `（票据来源：${src}）原始返回：${text.slice(0, 300)}`
@@ -691,7 +734,21 @@ export function loaderHook(input, options = {}) {
               + "并带上 beacon_napi.node（只有它能绑定登录身份）。"
               + "没有这套文件时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
               + `（票据来源：${src}）原始返回：${text.slice(0, 300)}`
-          return errorResponse(503, "risk_blocked", message)
+          // ⚠ 用 403 而不是 503：503 = 「可重试」，magpie 会不停重试同一个账号 ——
+          //   而风控是**账号侧**的（请求越密，风控窗口越长），重试只会把账号压死在风控里。
+          //   403 + X-Magpie-Sign-In 让 magpie 换账号 / 停下来，而不是继续打。
+          const coolMs = noteDeviceRisk(creds.guid)
+          // ⚠ 503 而不是 403：403 会让 DSH 直接停任务，503 才是「可重试」。
+          //   真正的稳定靠**冷却**：接下来一段时间不再出网打这台设备，
+          //   否则请求越密、账号/设备的风控窗口越长（实测能把账号压死一整天）。
+          return errorResponse(
+            503,
+            "risk_blocked",
+            message +
+              `（本机设备已进入风控冷却，约 ${minutesLeft(coolMs)} 分钟内不再出网 —— 风控按设备判，换账号没用；` +
+              `这段时间请改用别的供应商，到点后插件会自动恢复）`,
+            { "Retry-After": String(Math.max(30, Math.ceil(coolMs / 1000))) },
+          )
         }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
           // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）

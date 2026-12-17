@@ -1,3 +1,5 @@
+// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
+process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // issue #8 回归锁：main-auto 能力声明 + 三种图片输入归一。
 // 全部离线；远程图片与 Marvis 网关都用 stub，不需要凭据。
 

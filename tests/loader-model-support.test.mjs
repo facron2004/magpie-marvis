@@ -1,3 +1,5 @@
+// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
+process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // tests/loader-model-support.test.mjs —— 模型不可用名单闸（只拦明确不可用的模型）
 //
 // 事故现场：手工配置或陈旧路由里写着 `marvis/kimi-k2.5`（上游稳定 5104002 RPC 500）——
