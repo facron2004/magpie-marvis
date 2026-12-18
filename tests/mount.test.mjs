@@ -192,7 +192,9 @@ test("refresh 走串行锁（成对轮换的 token 不能被并发打掉）", ()
 
 test("native 目录若存在则出票文件必须齐全（缺一个就静默返回 null）", () => {
   // ⚠ 这些二进制是**可选增强**，不随仓库分发（平台相关、体积大）。
-  //   目录不存在时直接跳过 —— 不能因为没装它就判测试失败。
+  //   2026-12-18 起默认出票是纯 JS 本地签（src/marvis/local-uskey.mjs），
+  //   native/ 里的 DLL 只是回退路径（MARVIS_USKEY_LOCAL=0 才用），没装也能正常跑。
+  //   目录里没有任何二进制时直接跳过 —— 不能因为没装它就判测试失败。
   //
   // 出票有两条等价通道，二选一即可：
   //   ① beacon_napi.node（Node 插件版客户端带的那套）
@@ -200,6 +202,8 @@ test("native 目录若存在则出票文件必须齐全（缺一个就静默返�
   // 两种都需要 qimei.dll / beacon_sdk.dll 作为兄弟依赖。
   const dir = fileURLToPath(new URL("../native", import.meta.url))
   if (!existsSync(dir)) return
+  const binaries = ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll", "beacon_napi.node", "beacon_shim.dll"]
+  if (!binaries.some((f) => existsSync(join(dir, f)))) return // 只有源码 / 没有装 DLL：可选增强未安装
   for (const f of ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"]) {
     assert.ok(existsSync(join(dir, f)), `native/${f} 必须齐全（else getUskey() 静默返回 null）`)
   }
