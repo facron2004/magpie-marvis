@@ -19,26 +19,55 @@
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { BASE, QQ_APP_ID, BUSINESS_ID, LOGIN_TYPE } from "../context.mjs"
+import { BASE, QQ_APP_ID, WX_APP_ID, BUSINESS_ID, LOGIN_TYPE } from "../context.mjs"
 import { ualSignature } from "./protocol.mjs"
 import { expiresAtOf, ttlFor } from "./expiry.mjs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 
+/** 插件根目录的 native/wx-appid（不入库；本机提取或手写的覆盖值）。 */
+function wxAppIdFile() {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "wx-appid")
+}
+
 /**
- * 微信开放平台 appid。不写进源码：环境变量优先，其次插件 native/wx-appid（不入库）。
+ * 读 native/wx-appid。没有、读失败、或只剩空白都当没配。
+ * @returns {string}
+ */
+export function readWxAppIdFile() {
+  try {
+    const file = wxAppIdFile()
+    if (!existsSync(file)) return ""
+    return readFileSync(file, "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * 微信开放平台 appid。
+ * 优先级：环境变量 MARVIS_WX_APP_ID > native/wx-appid > 内置公开客户端 appid。
+ * 内置值见 context.mjs 的 WX_APP_ID，是官方渲染层的公开 OAuth client id，不是密钥。
+ * 默认安装（GitHub 源、没有本机文件）必须能拼出授权页，所以不能只靠不入库的文件。
+ * @param {{ env?: string, file?: string }} [sources]
+ * @returns {string}
+ */
+export function resolveWxAppId({ env, file } = {}) {
+  const fromEnv = String(env ?? "").trim()
+  if (fromEnv) return fromEnv
+  const fromFile = String(file ?? "").trim()
+  if (fromFile) return fromFile
+  return WX_APP_ID
+}
+
+/**
  * @returns {string}
  */
 export function wxAppId() {
-  const fromEnv = String(process.env.MARVIS_WX_APP_ID ?? "").trim()
-  if (fromEnv) return fromEnv
-  const file = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "wx-appid")
-  try {
-    if (existsSync(file)) return readFileSync(file, "utf8").trim()
-  } catch {
-    /* 读不到就当没配 */
-  }
-  return ""
+  return resolveWxAppId({
+    env: process.env.MARVIS_WX_APP_ID,
+    file: readWxAppIdFile(),
+  })
 }
 
 const require = createRequire(import.meta.url)
@@ -64,7 +93,13 @@ const REDIRECT = `${BASE}/marvis_client_login/marvis_oauth`
 export function authorizeUrl(loginType, guid) {
   if (loginType === "WX") {
     const appid = wxAppId()
-    if (!appid) throw new Error("未配置微信 appid。设置环境变量 MARVIS_WX_APP_ID，或写入插件 native/wx-appid。")
+    if (!appid) {
+      throw new Error(
+        "未配置微信 appid。这是 Marvis 官方客户端渲染层里的公开 OAuth client id（不是密钥），" +
+          `默认应为 ${WX_APP_ID || "wxb650708317d56f88"}。` +
+          "也可设置环境变量 MARVIS_WX_APP_ID，或把该值写一行到插件目录 native/wx-appid。",
+      )
+    }
     const p = new URLSearchParams({
       appid,
       // ⚠ 同样必须带 ?login_type=WX

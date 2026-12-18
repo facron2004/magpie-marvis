@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.61 — 2026-12-18
+
+**修（GitHub 源默认安装缺微信 appid，微信登录 / 粘贴回调直接报「未配置」，issue #2）**
+
+- 0.2.60 起 `wxAppId()` 不再内置 appid，只读环境变量 `MARVIS_WX_APP_ID` 或插件目录 `native/wx-appid`。
+  仓库不带这个文件（`.gitignore`，`extract-native` 也不提取），`magpie plugin add github:facron2004/magpie-marvis`
+  装完点「微信登录」或「粘贴回调」会立刻抛「未配置微信 appid」。QQ 登录不受影响
+- 这个值是官方 Windows 客户端渲染层写死的公开 OAuth client id（`wxb650708317d56f88`），
+  和 `QQ_APP_ID` 同一类，不是密钥。重新作为兜底内置，默认安装不用再手写文件
+- 优先级不变：环境变量 > `native/wx-appid` > 内置公开值。文件或环境变量仍可覆盖；
+  文件是空白、或读失败，都回落到内置值，而不是再抛「未配置」
+
 ## 0.2.60 — 2026-12-18
 
 **改（模型表按 2026-12-18 逐槽位实测重写：显示名 = 实际模型名，删掉不可用槽位）**

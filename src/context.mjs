@@ -32,8 +32,15 @@ export const BUSINESS_ID = "marvis_client"
 /** 业务接口签名用的 accessKey —— 明文硬编码在 Marvis 渲染层里，不是密钥 */
 export const ACCESS_KEY = "fpzkeTlcGLVP37qiOWd29MyaOqaJYxMi"
 
-/** QQ 互联 appid（登录用）。微信 appid 不写在源码里，见 login.mjs 的 wxAppId。 */
+/**
+ * QQ 互联 / 微信开放平台 appid（登录用）。
+ * 都是官方客户端渲染层写死的公开 OAuth client id，不是密钥：
+ * `const dt = { WX: "wxb650708317d56f88", QC: "1903794758" }`。
+ * 微信这个值必须随包带走——GitHub 源安装没有 `native/wx-appid`，缺了点微信登录会直接失败。
+ * 环境变量 `MARVIS_WX_APP_ID` 或插件 `native/wx-appid` 仍可覆盖，见 login.mjs 的 wxAppId。
+ */
 export const QQ_APP_ID = "1903794758"
+export const WX_APP_ID = "wxb650708317d56f88"
 
 /**
  * 续期端点（**POST**，body 是 `{userInfo:{openId, refreshToken, accessToken, loginType}}`）。
