@@ -8,11 +8,12 @@ process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // 而文案还说它们「已失效或未知」。
 //
 // 新策略（0.2.22）：
-//   · 只用 context.mjs 的 `isUnavailableModel` 拦**明确不可用**的模型（当前只有 `kimi-k2.5`）；
+//   · 只用 context.mjs 的 `isUnavailableModel` 拦**明确不可用**的模型（0.2.60：kimi-k2.5 +
+//     0.2.59 那 3 个 400 槽位 claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 等，见 UNAVAILABLE_MODEL_IDS）；
 //   · 其余模型（含 TABLE 外的旧真实槽位、随手编的 ID）一律出网，由上游响应决定；
 //   · 上游 `4130001` / `无效模型id` → 模型级 404（此时 fetch 已经是 1 次：真的问过上游）；
 //   · `5104002` 是 RPC 故障，**不**做全局 404 映射；
-//   · TABLE 8 条 + 旧数字下标 0..7 不回归；`main-auto` 仍是内部槽位，显示名不变。
+//   · TABLE 8 条（0.2.60 的新 8 条）+ 旧数字下标 0..7 不回归；`main-auto` 仍是内部槽位，显示名 `auto`。
 //   · denylist 判定对首尾空白 / 大小写不敏感：`"kimi-k2.5 "` / `"Kimi-K2.5"` 这类
 //     手工配置写法同样本地 404、fetch 0（`isUnavailableModel` 先 trim + toLowerCase）。
 //
@@ -79,7 +80,7 @@ function requestFor(model, stream = false) {
 }
 
 /** 上游正常回包（200，非流式 JSON） */
-function upstreamOk(model = "deepseek-v4-1-flash-261017") {
+function upstreamOk(model = "auto") {
   return new Response(
     JSON.stringify({
       id: "chatcmpl-test",
@@ -226,7 +227,8 @@ test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", asy
   assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 8)
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
   assert.equal(DEFAULT_MODEL, "main-auto", "main-auto 仍是内部槽位")
-  assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名仍是真实模型名")
+  assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名不能是槽位名")
+  assert.equal(DISPLAY_BY_SLOT["main-auto"], "auto", "main-auto 按难度路由，显示名只叫 auto")
 
   const cases = []
   for (const [slot, display] of Object.entries(DISPLAY_BY_SLOT)) {

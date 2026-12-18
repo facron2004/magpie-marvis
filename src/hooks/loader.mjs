@@ -1,4 +1,4 @@
-// ④ auth.loader —— 接管所有出站请求
+﻿// ④ auth.loader —— 接管所有出站请求
 //
 // 这里只做四件事：
 //   1. 每次请求**现签一个 uskey**（同一 uskey 只给 2 次，第 3 次 403）
@@ -351,7 +351,7 @@ function systemFirstLineOf(bodyString) {
 //   TABLE 是**对外展示目录**，不是「上游可用集合」：`app-auto` / `file-auto` /
 //   `computer-auto` / `browser-auto` 这类旧真实槽位不在 TABLE 里，上游却仍然 200。
 //   拿 TABLE 做 allowlist 会把它们本地 404 掉（0.2.21 的事故）。
-//   准入只查 `isUnavailableModel`（明确不可用名单，当前只有 `kimi-k2.5`），其余交给上游判。
+//   准入只查 `isUnavailableModel`（明确不可用名单，0.2.60 起含 kimi-k2.5 与 3 个 400 的旧槽位），其余交给上游判。
 
 /** 请求体里到底有没有指定模型（空 / null 的交回上游判） */
 function hasModelId(value) {
@@ -361,7 +361,7 @@ function hasModelId(value) {
 /**
  * 明确不可用的模型：**本地** 404，不出网、不 fallback。
  *
- * 只对 `isUnavailableModel` 命中名单的模型生效（当前只有 `kimi-k2.5`）。
+ * 只对 `isUnavailableModel` 命中名单的模型生效（0.2.60：kimi-k2.5 + claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 等，见 UNAVAILABLE_MODEL_IDS）。
  * TABLE 外的旧真实槽位不归这里管 —— 它们照常出网，可用性由上游响应决定。
  *
  * 为什么是 404 而不是 401/500（AGENTS 坑 6）：
@@ -617,7 +617,7 @@ export function loaderHook(input, options = {}) {
               changed = true
             }
             if (hasModelId(json.model) && isUnavailableModel(json.model)) {
-              // 明确不可用名单（当前只有 kimi-k2.5）：本地挡掉，不出网、不 fallback。
+              // 明确不可用名单（0.2.60：kimi-k2.5 + 3 个 400 旧槽位等）：本地挡掉，不出网、不 fallback。
               unavailableModel = String(json.model)
             }
             if (unavailableModel === null) {

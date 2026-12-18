@@ -1,10 +1,13 @@
 // 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
 process.env.MARVIS_COOLDOWN_DISABLE = "1"
-// tests/model-alias.test.mjs —— 旧数字模型 ID 的兼容映射
+// tests/model-alias.test.mjs —— 旧数字模型 ID / 旧显示名的兼容映射
 //
 // 0.2.x 的 config.models 是数组，magpie 持久化成下标 "0"…"7"；
 // 旧路由组仍引用 marvis/0，请求体就是 model:"0"，上游 400 无效模型 id。
 // loader 必须把它归一成真正的槽位名。
+//
+// 0.2.60 按 2026-12-18 实测重写了模型表（显示名 = 实际服务的模型名），
+// 旧显示名 / 旧槽位名都进了 LEGACY_DISPLAY_ALIASES，已有路由不被打断。
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -14,14 +17,15 @@ import { MODEL_ALIASES, canonicalModelId, displayModelId, DISPLAY_BY_SLOT } from
 
 test("数字 ID 按 TABLE 顺序映射到槽位名", () => {
   assert.equal(canonicalModelId("0"), "main-auto")
-  assert.equal(canonicalModelId("7"), "hunyuan-turbos-vision")
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto", "真实模型名也要归一成槽位")
+  assert.equal(canonicalModelId("7"), "venus-vision-llm")
+  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto", "旧显示名也要归一成槽位")
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
 })
 
 test("真实槽位名 / 未知 ID 原样返回", () => {
   assert.equal(canonicalModelId("main-auto"), "main-auto")
-  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4-pro-external")
+  assert.equal(canonicalModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("hy4"), "hy4")
   assert.equal(canonicalModelId("not-a-model"), "not-a-model")
   assert.equal(canonicalModelId(undefined), "")
 })
@@ -33,24 +37,37 @@ test("loader 确实调用了归一函数（改回不调用会 400）", () => {
 })
 
 test("旧显示名 deepseek-v4-pro-202606 仍能归一（改名不打断已有路由）", () => {
-  // 0.2.22 及以前该槽位的展示名就是它；用户路由组里可能还写着这个名字
-  assert.equal(canonicalModelId("deepseek-v4-pro-202606"), "deepseek-v4-pro-external")
+  // 0.2.22 及以前该槽位的展示名就是它；用户路由组里可能还写着这个名字。
+  // 0.2.60 起 `deepseek-v4-pro-external` 槽位 → 显式的 deepseek-v4.1-flash-external 槽位。
+  assert.equal(canonicalModelId("deepseek-v4-pro-202606"), "deepseek-v4.1-flash-external")
 })
 
-test("两条 4.1f 条目并存，但归一到不同槽位", () => {
-  // main-auto：显示名 = 实际模型名；防降级条目：同模型、另一条服务端路由（带后缀区分）
+test("0.2.59 的两条 DeepSeek 4.1f 显示名 / 防降级名仍能归一，且不塌成同一个槽位", () => {
+  // 0.2.59: main-auto 显示名 deepseek-v4-1-flash-261017；防降级条目（deepseek-v4-pro-external 槽位）
+  // 显示名 deepseek-v4-1-flash-261017-antidowngrade。现在它们分别落到两个真实槽位。
   assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto")
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"), "deepseek-v4-pro-external")
+  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4.1-flash-external")
   assert.notEqual(
     canonicalModelId("deepseek-v4-1-flash-261017"),
     canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
-    "两条条目不能塌成同一个槽位（塌了就不是替代路由了）",
+    "旧主路由与旧防降级路由不能塌成同一个槽位",
   )
-  assert.equal(displayModelId("deepseek-v4-pro-external"), "deepseek-v4-1-flash-261017-antidowngrade")
+  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external")
+  assert.equal(displayModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-official")
+  assert.equal(displayModelId("main-auto"), "auto")
 })
 
 test("0.2.23/0.2.24 的中文后缀显示名仍能归一（改名不打断已有路由）", () => {
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017 (防降级)"), "deepseek-v4-pro-external")
+  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017 (防降级)"), "deepseek-v4.1-flash-external")
+})
+
+test("0.2.59 其他旧显示名 / 旧槽位名 → 当前实际模型槽位", () => {
+  assert.equal(canonicalModelId("deepseek-v4-flash-ga-260731"), "deepseek-v4-flash-volcengine")
+  assert.equal(canonicalModelId("hy3-preview-agent"), "deepseek-v4-flash-volcengine")
+  assert.equal(canonicalModelId("hy3-preview-agent-real"), "hy4-flash")
+  assert.equal(canonicalModelId("hy3"), "hy4-flash")
+  assert.equal(canonicalModelId("hunyuan-turbos-vision"), "HY-Vision-2.0-instruct")
 })
 
 test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端（Copilot）在回复阶段卡死", () => {
@@ -58,4 +75,15 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
   for (const [slot, name] of Object.entries(DISPLAY_BY_SLOT)) {
     assert.match(name, /^[\x20-\x7e]+$/, `槽位 ${slot} 的显示名含非 ASCII 字符：${name}`)
   }
+})
+
+test("0.2.60 的表：显示名 = 2026-12-18 实测实际模型名（两个例外见注释）", () => {
+  assert.equal(DISPLAY_BY_SLOT["main-auto"], "auto", "main-auto 按难度路由，不能冒充固定模型名")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-external"], "deepseek-v4.1-flash-external")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-official"], "deepseek-v4.1-flash-official")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4-flash-volcengine"], "deepseek-v4-flash-volcengine")
+  assert.equal(DISPLAY_BY_SLOT["hy4"], "hy4")
+  assert.equal(DISPLAY_BY_SLOT["hy4-flash"], "hy4-flash")
+  assert.equal(DISPLAY_BY_SLOT["HY-Vision-2.0-instruct"], "HY-Vision-2.0-instruct")
+  assert.equal(DISPLAY_BY_SLOT["venus-vision-llm"], "qwen3-vision")
 })

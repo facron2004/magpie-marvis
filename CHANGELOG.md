@@ -3,6 +3,30 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.60 — 2026-12-18
+
+**改（模型表按 2026-12-18 逐槽位实测重写：显示名 = 实际模型名，删掉不可用槽位）**
+
+- 显示名不再写旧快照名，改成**响应体 `model` / 响应头 `marvis-actual-model` 实测值**：
+  `auto`（`main-auto` 按难度路由，没有固定落点）、`deepseek-v4.1-flash-external`、
+  `deepseek-v4.1-flash-official`、`deepseek-v4-flash-volcengine`、`hy4`、`hy4-flash`、
+  `HY-Vision-2.0-instruct`、`qwen3-vision`（槽位 `venus-vision-llm` → `server:279790`，自报 Qwen3）
+- **删掉 3 个 400 的槽位**：`claude-sonnet-4-6`、`claude-opus-4-6`、`gpt-5.4`（以及 `gpt-5.4-2026-03-05` 显示名）；
+  连同 `claude-opus-4-6-thinking` / `glm-5v-turbo-thinking` / `memory-compress` / `kimi-k2.5` /
+  `hy4-pro` / `hy4-turbo` / `hy4-flash-preview` / `hy4-flash-261017` 一起进 `UNAVAILABLE_MODEL_IDS` ——
+  旧配置里的这些条目会被清掉，旧路由再指向它们会在本地 404（不出网）
+- **新增 5 条实测可用**：`deepseek-v4.1-flash-external`、`deepseek-v4.1-flash-official`、
+  `deepseek-v4-flash-volcengine`、`hy4`、`qwen3-vision`；`hy4` / `hy4-flash` / volcengine 实测都能识图、调工具、
+  支持 low/high/max 三挡 `reasoning_effort`；`HY-Vision-2.0-instruct` 不调工具（实测，去掉 `tool_call`）
+- 旧显示名 / 旧槽位名（`deepseek-v4-1-flash-261017`、`…-antidowngrade`、`deepseek-v4-pro-external`、
+  `deepseek-v4-flash-ga-260731`、`hy3`、`hunyuan-turbos-vision` 等）全部进 `LEGACY_DISPLAY_ALIASES`，
+  已有路由不被打断；`deepseek-v4-pro-external` 归一到现在真正可用的 `deepseek-v4.1-flash-external`
+- `expectedServedModel("main-auto")` 改为 `null`（按难度路由，没有固定落点），
+  `expectedServedModel("venus-vision-llm")` → `server:279790`；`scripts/probe-served-model.mjs` 默认槽位与文案同步
+- 计费价改从 models.dev 目录的 `tencent-tokenhub/deepseek-v4.1-flash`、`tencent-tokenhub/hy4`、
+  `tencent-tokenhub/hy4-flash` 取（`deepseek/deepseek-v4-flash` 仍给 volcengine 那条用）
+- 测试：8 条表 / 旧名归一 / denylist 扩表 / variants / 价格全部同步（220 项：216 过、4 skip、0 失败）
+
 ## 0.2.59 — 2026-12-18
 
 **修（4100404 的真根因：官方 Beacon SDK 的 uskey 票已被上游弃用，改成纯 JS 本地签）**

@@ -1,4 +1,4 @@
-// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
+﻿// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
 process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // issue #8 回归锁：main-auto 能力声明 + 三种图片输入归一。
 // 全部离线；远程图片与 Marvis 网关都用 stub，不需要凭据。
@@ -27,7 +27,7 @@ const AUTH = Object.freeze({
 })
 
 test("main-auto 在 config 与 provider.models 两种形状里都声明可收图", () => {
-  const id = "deepseek-v4-1-flash-261017"
+  const id = "auto"
   const staticModel = staticModels()[id]
   assert.equal(staticModel.apiId, "main-auto")
   assert.equal(staticModel.attachment, true)
@@ -130,7 +130,7 @@ test("loader 将远程图片归一后再发聊天请求，并移除旧 content-l
   try {
     const loader = await loaderHook()(async () => AUTH)
     const originalBody = JSON.stringify({
-      model: "deepseek-v4-1-flash-261017",
+      model: "auto",
       stream: false,
       messages: [
         { role: "user", content: [{ type: "image_url", image_url: { url: PUBLIC_IP_URL } }] },

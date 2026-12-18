@@ -7,10 +7,10 @@ import { costFromCatalog } from "./marvis/prices.mjs"
 //   推理   /v1/chat/completions   （OpenAI 兼容，不需要 UAL 签名）
 //   业务   /v3/*                  （钱包、用户信息；需要 md5 签名）
 //
-// ⚠ 模型表来自 Marvis 自己的 `_internal/CONFIG`（Fernet 加密的 config_defaults.yaml）。
-//   `model` 字段填的是**槽位名**，服务端再路由到真实模型
-//   （例：`main-auto` → 实际 `deepseek-v4-1-flash-261017`）。
-//   响应体的 `model` 字段会回真实模型名，看那个才是准的。
+// ⚠ 模型表来自 Marvis 自己的 `_internal/CONFIG`（Fernet 加密的 config_defaults.yaml）
+//   + 2026-12-18 逐槽位实测。`model` 字段填的是**槽位名**（或上游认的真实模型名），
+//   服务端再路由到真实模型（例：`main-auto` 按难度路由 —— L1 `deepseek-v4.1-flash-external`，
+//   L2 `server:290773`）。响应体的 `model` / 响应头 `marvis-actual-model` 才是实际服务的模型。
 
 /** 厂商 id：agent 用 `<id>/<model>` 命名 */
 export const PROVIDER = "marvis"
@@ -83,61 +83,53 @@ const DEFAULT_OUTPUT = 32_000
  * 静态模型表 —— 没人登录时也能显示。
  *
  * 每条：`[槽位 id, 显示名, 上下文, 能力]`
- *   · `auto` 结尾的是服务端自动路由槽位（"按任务难度匹配 Hy4 / DeepSeek V4.1 Flash"）
- *   · 其余是显式模型
+ *   · 显示名 = **2026-12-18 逐槽位实测**上游实际服务的模型名（响应体 `model` / 响应头 `marvis-actual-model`）
+ *   · 槽位 id 是发给上游 `model` 字段的值。除下面两条外，槽位 id 就是真实模型名：
+ *       - `main-auto`：服务端自动路由（按难度选模型），不是某个固定模型
+ *       - `venus-vision-llm`：上游实际 id 是内部号 `server:279790`（自报 Qwen3）
  *
- * ⚠ 只列**真实存在**的槽位（来自 config_defaults.yaml 的 25 条注册表），
- *   不猜、不补。`local_model` / `warmup_model` / `*placeholder` 是内部占位，不对外。
+ * ⚠ 2026-12-18 实测（逐槽位串行直连上游，间隔 1.5–2.2s）：
+ *   main-auto → L1 `deepseek-v4.1-flash-external`（marvis-model-level: 1）；
+ *               L2 `server:290773`（marvis-model-level: 2，自报通义千问 Qwen）；响应体 model 永远是 `default`。
+ *               **没有任何一次落到 hy4 / hy4-flash** —— 客户端「Hy4、Deepseek V4.1 flash」是 11-22 的旧披露文案。
+ *   deepseek-v4.1-flash-external / deepseek-v4.1-flash-official → 同名模型（两条固定通道；都能识图 + 调工具 + 三挡 reasoning_effort）
+ *   deepseek-v4-flash-volcengine（原 `hy3-preview-agent` 槽位）→ 同名模型（12-17 还是 deepseek-v4-flash-ga-260731）；
+ *     能识图 + 调工具，low/high/max 三挡 reasoning_effort 都 200
+ *   hy4 → hy4（约 9–13s）；hy4-flash → hy4-flash（约 1–3s）；两者都能识图 + 调工具 + low/high/max 三挡都 200
+ *   HY-Vision-2.0-instruct（原 `hunyuan-turbos-vision` 槽位）→ 同名模型：能识图，不吐 reasoning、不调工具
+ *   venus-vision-llm → server:279790（自报 Qwen3）：能识图、能调工具，无 reasoning
+ *
+ * 已删除（2026-12-18 实测 400 无效模型id / 500 RPC，不是我们这边的问题；同时进了 UNAVAILABLE_MODEL_IDS）：
+ *   claude-sonnet-4-6 · claude-opus-4-6 · claude-opus-4-6-thinking · gpt-5.4 · gpt-5.4-2026-03-05
+ *   glm-5v-turbo-thinking · memory-compress · kimi-k2.5（500 RPC）
+ *   hy4-pro · hy4-turbo · hy4-flash-preview · hy4-flash-261017（400）
+ *
+ * 已下线、不再展示（旧路由仍可用，见 LEGACY_DISPLAY_ALIASES）：
+ *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（与上面的显式槽位同一个模型，不重复列）
+ *   hy3-preview-agent → deepseek-v4-flash-volcengine；hy3-preview-agent-real → hy4-flash
+ *   app-auto → deepseek-v4.1-flash-official；file-auto / computer-auto / browser-auto → deepseek-v4.1-flash-external
+ *   hunyuan-2.0-instruct-20251111 → 200，但响应头 actual 是 hy4-flash、无 reasoning（hy4-flash 的旧入口，不重复列）
  */
 const TABLE = [
+  // ── 自动路由（默认）────────────────────────────────────────────
   // ⚠ 上下文窗口：实测 main-auto 发 400,000 字符（190,511 tokens）返回 200，
   //   已远超 config_defaults.yaml 声明的 128k —— 所以按 1M 声明（用户要求，出问题再调）。
-  // ⚠ 2026-11-06 逐槽位实测（每槽连发 5 次、5 种不同难度提示词，路由 100% 稳定）。
-  //   显示名 = **真实模型名**，槽位名写进 id —— 卡片上看到的就是实际在跑什么。
-  // ⚠ 真实模型 id 不能直接当 `model` 传（会 400 无效模型id），只能填槽位名。
-  //
-  // 为什么不列 file-auto / computer-auto / browser-auto / app-auto：
-  //   前三个实测**全部**路由到 `deepseek-v4-1-flash-261017`，和 main-auto 一模一样，
-  //   列出来只会在列表里重复 4 条同名模型。main-auto 是主对话槽位，最稳定，留它一个。
-  //
-  // ⚠ 2026-12-17 实测（换账号后逐槽位打上游）：
-  //   main-auto / deepseek-v4-pro-external → deepseek-v4-1-flash-261017 或 deepseek-v4.1-flash-external
-  //     （两者在服务端轮换，所以「实际服务哪个」不固定，自查只认响应体里的 model）；
-  //   hy3-preview-agent → deepseek-v4-flash-ga-260731；hy3-preview-agent-real → hy4-flash；
-  //   hunyuan-turbos-vision → HY-Vision-2.0-instruct；
-  //   app-auto → deepseek-v4.1-flash-official、file-auto → deepseek-v4.1-flash-external（没对外暴露）；
-  //   claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 → 上游回 **400 无效模型id**（该账号无这三个槽位）。
-  //
-  // 已移除（上游 400 无效模型id / 500 / 空响应，不是我们这边的问题）：
-  //   glm-5v-turbo-thinking · claude-opus-4-6-thinking · memory-compress · profile-request-placeholder
-  //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
+  // 它不是固定模型：L1/L2 两条分支实测不同（见上），所以显示名只叫 `auto`，不冒充任何模型名。
+  ["main-auto", "auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
 
-  // ── DeepSeek ────────────────────────────────────────────────
-  ["main-auto", "deepseek-v4-1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
-  // ⚠ 2026-11-13 实测：`deepseek-v4-pro-external` 回的是 `deepseek-v4-1-flash-261017`，
-  //   不是名字暗示的 pro —— 显示名跟着实际值走，并加后缀与上面的 main-auto 区分。
-  //   留这条的理由：auto 家族（main-auto / file-auto / computer-auto / browser-auto）
-  //   在服务端是**按账号**改路由的，这条固定映射不受影响 —— 账号被改路由时它是可用的替代槽位。
-  //
-  // ⚠ 2026-11-17（issue #43）：被改路由的号会落到**某个旧快照**，而旧快照的名字**不固定** ——
-  //   已知出现过 `deepseek-v4-flash-ga-260731`（#13）与 `deepseek-v4-flash-202605`（#43）。
-  //   所以别把任何具体名字写死成「降级落点」；判定只认响应体里的 `model`，
-  //   自查用 `node scripts/probe-served-model.mjs`。
-  //
-  // ⚠ 2026-11-15：后缀**必须是纯 ASCII、不能有空格与全角括号**（此前用的是 ` (防降级)`）。
-  //   用户实测在 VS Code Copilot 里选它会在回复阶段一直卡住（DSH 下同一条正常，见 issue #15）——
-  //   模型名带空格/中文在客户端那一层会被拿去做 header 或 URL 处理，非 ASCII 会出问题。
-  ["deepseek-v4-pro-external", "deepseek-v4-1-flash-261017-antidowngrade", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
-  ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true, catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
+  // ── DeepSeek V4.1 Flash（两条固定通道）──────────────────────────
+  ["deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  ["deepseek-v4-flash-volcengine", "deepseek-v4-flash-volcengine", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
 
-  // ── 其他厂商 ─────────────────────────────────────────────────
-  // ⚠ 2026-12-17 实测：`hy3-preview-agent-real` 现在回的是 **hy4-flash**（不是 hy3）。
-  //   显示名跟着实际值走，否则卡片上写的名字和真实服务的模型对不上。
-  ["hy3-preview-agent-real", "hy4-flash", 1_000_000, { reasoning: true, tools: true, catalog: ["hy4-flash", "hy3"] }],
-  ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-sonnet-4-6", "claude-sonnet-4-6"] }],
-  ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-opus-4-6", "claude-opus-4-6"] }],
-  ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["openai/gpt-5.4", "gpt-5.4"] }],
-  ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true, catalog: ["HY-Vision-2.0-instruct", "hunyuan-turbos-vision"] }],
+  // ── 混元 ────────────────────────────────────────────────────
+  ["hy4", "hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4"] }],
+  ["hy4-flash", "hy4-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4-flash"] }],
+  ["HY-Vision-2.0-instruct", "HY-Vision-2.0-instruct", 32_000, { vision: true, catalog: ["HY-Vision-2.0-instruct", "hunyuan-turbos-vision"] }],
+
+  // ── 其他 ────────────────────────────────────────────────────
+  // 上游实际 id 是内部号 server:279790（自报 Qwen3）；显示名取它自报的型号 + 能力后缀。
+  ["venus-vision-llm", "qwen3-vision", 32_000, { vision: true, tools: true }],
 ]
 
 function costOf(cap) {
@@ -232,18 +224,23 @@ export const PLUGIN_OPTIONS = Object.freeze([
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
  *
- * ⚠ 不能直接拿 `DISPLAY_BY_SLOT` 比：显示名里有**我们加的后缀**
- *   （`deepseek-v4-1-flash-261017-antidowngrade`），而上游回的 model 一直是
- *   `deepseek-v4-1-flash-261017`。后缀只是 UI 标记，剥掉才是上游名字。
+ * 显示名就是 2026-12-18 实测的实际模型名，所以默认 = 显示名。
+ * 两个例外：
+ *   · `main-auto` → `null`：服务端按难度自动路由，没有固定落点
+ *     （实测 L1 `deepseek-v4.1-flash-external`、L2 `server:290773`），没法断言「应该是什么」
+ *   · `venus-vision-llm` → 上游实际 id `server:279790`（自报 Qwen3；显示名取了 `qwen3-vision`）
  *
  * @param {string} slot
- * @returns {string}
+ * @returns {string | null}
  */
-export const OURS_DISPLAY_SUFFIX = "-antidowngrade"
+const SERVED_BY_SLOT = Object.freeze({
+  "main-auto": null,
+  "venus-vision-llm": "server:279790",
+})
 
 export function expectedServedModel(slot) {
-  const display = DISPLAY_BY_SLOT[slot] ?? slot
-  return display.endsWith(OURS_DISPLAY_SUFFIX) ? display.slice(0, -OURS_DISPLAY_SUFFIX.length) : display
+  if (Object.hasOwn(SERVED_BY_SLOT, slot)) return SERVED_BY_SLOT[slot]
+  return DISPLAY_BY_SLOT[slot] ?? slot
 }
 
 /** 槽位名 → 卡片/路由上显示的真实模型名 */
@@ -252,20 +249,32 @@ export const DISPLAY_BY_SLOT = Object.freeze(
 )
 
 /**
- * 已下线的**旧显示名** → 当前槽位。
+ * 已下线的**旧显示名 / 旧槽位名** → 当前槽位。
  *
  * ⚠ 与 `MODEL_ALIASES`（数字下标）分开：那个锁的是 TABLE 位置契约，这个只管改过名的条目。
  *
- * `deepseek-v4-pro-external` 在 0.2.22 及以前的展示名是 `deepseek-v4-pro-202606`；
- * 2026-11-13 实测该槽位实际回 `deepseek-v4-1-flash-261017`，显示名随之改。
- * 用户的路由组里可能还写着旧名字（`marvis/deepseek-v4-pro-202606`）——
- * 不归一就会被原样发给上游，回 `400 无效模型id`，等于升级即打断在用的路由。
+ * 0.2.60 按 2026-12-18 实测把显示名重写成了**实际服务的模型名**，
+ * 同时删掉了 3 个 400 的槽位（claude / gpt）并新增了可用槽位 —— 槽位本身换了一批名字。
+ * 用户的路由组 / 旧配置里还写着旧名字（`marvis/deepseek-v4-1-flash-261017` 等），
+ * 不归一就会被原样发给上游（`400 无效模型id`）或落进「默认表外保留」分支 ——
+ * 等于升级即打断在用的路由。这里把旧名字都映射到**现在真正可用的槽位**。
  */
 const LEGACY_DISPLAY_ALIASES = Object.freeze({
-  "deepseek-v4-pro-202606": "deepseek-v4-pro-external",
-  // 0.2.23 / 0.2.24 用过的带中文后缀的显示名。0.2.25 换成纯 ASCII（见 TABLE 里的注释），
-  // 已经写好它的路由组不能因此 400。
-  "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4-pro-external",
+  // 0.2.59 的 main-auto 显示名 → main-auto（现在显示 `auto`）
+  "deepseek-v4-1-flash-261017": "main-auto",
+  // 0.2.59 的防降级条目（`deepseek-v4-pro-external` 槽位）→ 显式 external 槽位（同一个模型）
+  "deepseek-v4-1-flash-261017-antidowngrade": "deepseek-v4.1-flash-external",
+  "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4.1-flash-external",
+  "deepseek-v4-pro-202606": "deepseek-v4.1-flash-external",
+  "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
+  // 0.2.59 的 hy3-preview-agent 显示名 → 现在的实际模型
+  "deepseek-v4-flash-ga-260731": "deepseek-v4-flash-volcengine",
+  "hy3-preview-agent": "deepseek-v4-flash-volcengine",
+  // 0.2.59 的 hy3-preview-agent-real 显示名 / 0.2.58 的 `hy3` → hy4-flash
+  "hy3-preview-agent-real": "hy4-flash",
+  hy3: "hy4-flash",
+  // 0.2.59 的 hunyuan-turbos-vision 槽位 → 上游认的真实模型名
+  "hunyuan-turbos-vision": "HY-Vision-2.0-instruct",
 })
 
 /** 真实模型名 → 上游接受的槽位名 */
@@ -284,8 +293,30 @@ export function canonicalModelId(model) {
   return MODEL_ALIASES[id] ?? LEGACY_DISPLAY_ALIASES[id] ?? SLOT_BY_DISPLAY[id] ?? id
 }
 
-/** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */
-export const UNAVAILABLE_MODEL_IDS = Object.freeze(["kimi-k2.5"].map((id) => id.trim().toLowerCase()))
+/**
+ * 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。
+ *
+ * 2026-12-18 逐槽位实测补进来的（都回 400 无效模型id / 500 RPC）：
+ *   · 0.2.59 表里那 3 个（claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4，含 gpt-5.4-2026-03-05）
+ *   · 探针里试过的其他已下线槽位
+ * 加进来的作用：`mergeModels` 会把用户旧配置里这些条目删掉（否则它们会走「默认表外保留」分支留在列表里）。
+ */
+export const UNAVAILABLE_MODEL_IDS = Object.freeze(
+  [
+    "kimi-k2.5",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-5.4",
+    "gpt-5.4-2026-03-05",
+    "glm-5v-turbo-thinking",
+    "memory-compress",
+    "hy4-pro",
+    "hy4-turbo",
+    "hy4-flash-preview",
+    "hy4-flash-261017",
+  ].map((id) => id.trim().toLowerCase()),
+)
 
 /**
  * 模型是否属于明确的不可用名单。

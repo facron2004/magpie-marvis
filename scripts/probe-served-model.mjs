@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // 自查：你的 marvis 账号「实际被路由到哪个快照」
 //
-// 背景：auto 家族（main-auto 等）在服务端是**按账号**改路由的，被改到的号会落到旧快照。
-// 旧快照的名字**不固定** —— 已知出现过 `deepseek-v4-flash-ga-260731`（issue #13）、
-// `deepseek-v4-flash-202605`（issue #43）。判定只认**响应体里的 `model`**，不要认槽位名。
+// 背景：auto 家族（main-auto 等）在服务端是**按账号 / 按难度**路由的：
+// 2026-12-18 实测 main-auto 的 L1 → `deepseek-v4.1-flash-external`、
+// L2 → `server:290773`（自报通义千问 Qwen），响应体 model 永远是 `default`。
+// 所以 main-auto 没有固定落点（`expectedServedModel("main-auto") === null`），
+// 探针只打印实测值、不做「声明 vs 实测」的断言。
+// 其余槽位的显示名就是实测模型名（见 context.mjs 的 TABLE 注释）。
 //
 // 这个脚本完全绕开 magpie：直接用插件自己的 `llmHeaders()` 打上游，
 // 所以供应商关掉、magpie 没开都能跑；也不动任何配置，只读本机的账号文件。
@@ -22,7 +25,7 @@ import { join } from "node:path"
 import { llmHeaders } from "../src/marvis/protocol.mjs"
 import { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel } from "../src/context.mjs"
 
-const DEFAULT_SLOTS = ["main-auto", "deepseek-v4-pro-external"]
+const DEFAULT_SLOTS = ["main-auto", "deepseek-v4.1-flash-external", "hy4", "hy4-flash"]
 const TIMEOUT_MS = 60_000
 
 function parseArgs(argv) {
@@ -33,7 +36,7 @@ function parseArgs(argv) {
     else if (a === "--slots") out.slots = String(argv[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     else if (a.startsWith("--slots=")) out.slots = a.slice(8).split(",").map((s) => s.trim()).filter(Boolean)
     else if (a === "-h" || a === "--help") {
-      console.log("用法: node scripts/probe-served-model.mjs [--slots main-auto,deepseek-v4-pro-external] [--json]")
+      console.log("用法: node scripts/probe-served-model.mjs [--slots main-auto,deepseek-v4.1-flash-external,hy4,hy4-flash] [--json]")
       process.exit(0)
     }
   }
@@ -125,6 +128,8 @@ for (const { accountId, acct } of list) {
   for (const slot of args.slots) {
     // 没在 TABLE 里声明的槽位（file-auto / app-auto …）没有「应该服务什么」可言：
     // 它们由服务端按槽位固定映射，实测是唯一判据 —— 别拿槽位名当期望值，否则全是假报警。
+    // main-auto 这类自动路由槽位 expectedServedModel 返回 null（没有固定落点）；
+    // 不在 TABLE 里的旧槽位（file-auto / app-auto …）同样没有「应该服务什么」。
     const declared = slot in DISPLAY_BY_SLOT ? expectedServedModel(slot) : null
     let r
     try {
@@ -153,16 +158,16 @@ if (args.json) {
   for (const r of rows) {
     const mark = r.declared === null ? "ℹ️ " : r.ok ? "✅" : r.served ? "⚠️ " : "❌"
     const got = r.served ?? `(HTTP ${r.status || "-"}${r.error ? " " + r.error : ""})`
-    const want = r.declared === null ? "（未声明，只看实测）" : r.declared
+    const want = r.declared === null ? "（自动路由/未声明，只看实测）" : r.declared
     console.log(`${mark} ${r.account.padEnd(18)} ${r.slot.padEnd(26)} 声明 ${want.padEnd(38)} 实服务 ${got}`)
     if (r.declared !== null && !r.ok && r.served) {
-      console.log(`     ↳ 这个号被路由到了别的快照：${r.served}（不是声明里的 ${r.declared}）`)
-      console.log(`       要拿回声明的模型，改用防降级槽位：deepseek-v4-pro-external`)
+      console.log(`     ↳ 实际服务的模型和显示名对不上：${r.served}（显示名是 ${r.declared}）`)
+      console.log(`       换一条固定映射的显式槽位：deepseek-v4.1-flash-external 或 hy4 / hy4-flash`)
     }
   }
   console.log()
   if (mismatch.length > 0) {
-    console.log(`⚠️  ${mismatch.length}/${rows.length} 条与声明不一致 —— 旧快照的名字不固定（ga-260731 / 202605 都出现过），只认响应体 model。`)
+    console.log(`⚠️  ${mismatch.length}/${rows.length} 条与声明不一致 —— 只认响应体 model / 响应头 marvis-actual-model。`)
   } else {
     console.log(`全部与声明一致（${rows.length} 条）。`)
   }

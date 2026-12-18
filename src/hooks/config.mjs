@@ -1,4 +1,4 @@
-// ① config —— 声明 provider 与静态模型表
+﻿// ① config —— 声明 provider 与静态模型表
 //
 // ⚠ `config.models` 必须有内容：它是**没人登录时**模型列表的唯一来源，
 //   空了就是「插件装上了但显示 0 models」。
@@ -18,7 +18,7 @@
 //     → 归一成真实显示名，`apiId` 保留上游槽位名
 //   · 默认表外的手工 / 旧槽位（`app-auto` / `file-auto` / `computer-auto` / `browser-auto` …）
 //     → **原样保留**，键 / id / name 都不改写成别的模型
-//   · 只有 `isUnavailableModel` 明确判为不可用的条目（当前只有 `kimi-k2.5`）被删除
+//   · 只有 `isUnavailableModel` 明确判为不可用的条目（0.2.60：kimi-k2.5 + 3 个 400 旧槽位等）被删除
 //
 // 边界一句话：**不可用 denylist + 其余保留**。默认表（TABLE）是**对外展示目录**，
 // 不是上游可用性的全集 —— 旧真实槽位不在目录里，但上游仍返回 200，删掉就是误伤用户配置。

@@ -15,7 +15,7 @@ OpenCode —— 不用 API key，用你的 **QQ 或微信** 登录。
 
 | | |
 |---|---|
-| **模型** | DeepSeek V4.1 Flash（主路由 + 防降级路由，**两条都能识图**）、DeepSeek V4 Flash、Hy3、Claude Sonnet 4.6、Claude Opus 4.6、GPT-5.4、HY-Vision 2.0 instruct —— 共 8 个模型 |
+| **模型** | **8 条，名字按 2026-12-18 逐槽位实测**：`auto`（按难度自动路由）、`deepseek-v4.1-flash-external`、`deepseek-v4.1-flash-official`、`deepseek-v4-flash-volcengine`、`hy4`、`hy4-flash`、`HY-Vision-2.0-instruct`、`qwen3-vision` |
 | **额度** | 一个号每天 1000 万**计费** token（缓存免费 + 输入输出五折，实际能跑 2000 万～5000 万+） |
 | **流式** | ✅ SSE 逐 token |
 | **思考** | ✅ `reasoning_content` 可见 |
@@ -144,24 +144,54 @@ magpie plugin add github:facron2004/magpie-marvis
 > 两个开关都带 `placement: "top"`，所以画在**账号下面、路由上面**（magpie #5269）。
 > 面板（输入框）没有位置字段，只能追加在编辑器末尾；想让它也置顶需要 magpie 上游支持。
 
-## 你的号被降级了没有？跑一条命令
+## 模型表（2026-12-18 实测重写）
 
-auto 家族（`main-auto` / `file-auto` / `computer-auto` / `browser-auto`）在服务端是**按账号**改路由的：
-同一个槽位，A 号可能服务 `deepseek-v4-1-flash-261017`，B 号被换到某个**旧快照**。
+模型条目的**显示名 = 上游实际服务的模型名**（响应体 `model` / 响应头 `marvis-actual-model`），
+槽位 id 是发给上游 `model` 字段的值。8 条里 6 条两者相同，只有两条例外：
 
-⚠ **旧快照的名字不固定** —— 已知出现过 `deepseek-v4-flash-ga-260731`（issue #13）、
-`deepseek-v4-flash-202605`（issue #43）。所以别记名字、也别信槽位名，
-**只认响应体里的 `model` 字段**：
+| 显示名（卡片 / 路由上看到的） | 发给上游的 model | 实际服务 |
+|---|---|---|
+| `auto` | `main-auto` | 按难度自动路由：L1 `deepseek-v4.1-flash-external`、L2 `server:290773`（自报通义千问 Qwen）；响应体 model 是 `default` |
+| `deepseek-v4.1-flash-external` | 同名 | `deepseek-v4.1-flash-external` |
+| `deepseek-v4.1-flash-official` | 同名 | `deepseek-v4.1-flash-official` |
+| `deepseek-v4-flash-volcengine` | 同名 | `deepseek-v4-flash-volcengine`（原 `hy3-preview-agent` 槽位，12-17 还是 `deepseek-v4-flash-ga-260731`） |
+| `hy4` | 同名 | `hy4` |
+| `hy4-flash` | 同名 | `hy4-flash` |
+| `HY-Vision-2.0-instruct` | 同名 | `HY-Vision-2.0-instruct`（能识图，不吐 reasoning、不调工具） |
+| `qwen3-vision` | `venus-vision-llm` | `server:279790`（自报 Qwen3；能识图、能调工具，无 reasoning） |
+
+⚠ 客户端 UI 上写的「Hy4、Deepseek V4.1 flash 自动匹配」是 11-22 的旧披露文案：
+2026-12-18 约 20 次 `main-auto` 探测**没有一次落到 hy4 / hy4-flash**。
+要用 Hy4 请直接选 `hy4` / `hy4-flash`。
+
+### 已删掉的槽位（实测 400 无效模型id / 500 RPC）
+
+`claude-sonnet-4-6`、`claude-opus-4-6`、`claude-opus-4-6-thinking`、`gpt-5.4`、
+`glm-5v-turbo-thinking`、`memory-compress`、`kimi-k2.5` 已从模型表删除并加入
+`UNAVAILABLE_MODEL_IDS`：旧配置里的这些条目会被清掉，旧路由再指向它们会在**本地** 404
+（不出网，不把账号拖进重试）。`hy4-pro` / `hy4-turbo` / `hy4-flash-preview` 同样 400，也进了名单。
+
+旧显示名（`deepseek-v4-1-flash-261017`、`…-antidowngrade`、`deepseek-v4-pro-external`、
+`deepseek-v4-flash-ga-260731`、`hy3` 等）仍能归一，已有路由不会断：
+
+| 旧显示名 / 旧槽位 | 现在归一到的槽位 |
+|---|---|
+| `deepseek-v4-1-flash-261017` | `main-auto`（显示 `auto`） |
+| `deepseek-v4-1-flash-261017-antidowngrade` / `deepseek-v4-pro-external` / `deepseek-v4-pro-202606` | `deepseek-v4.1-flash-external` |
+| `deepseek-v4-flash-ga-260731` / `hy3-preview-agent` | `deepseek-v4-flash-volcengine` |
+| `hy3-preview-agent-real` / `hy3` | `hy4-flash` |
+| `hunyuan-turbos-vision` | `HY-Vision-2.0-instruct` |
+
+### 自查实际服务的是哪个模型
 
 ```bash
-node scripts/probe-served-model.mjs          # 每个账号 × main-auto / 防降级槽位，各打一次
-node scripts/probe-served-model.mjs --json   # 机器可读；退出码 2 = 有号被路由到别的快照
+node scripts/probe-served-model.mjs          # 每个账号 × main-auto / external / hy4 / hy4-flash
+node scripts/probe-served-model.mjs --json   # 机器可读；退出码 2 = 显示名与实测不一致
 ```
 
 它绕开 magpie、直接用插件自己的 `llmHeaders()` 打上游（供应商关着也能跑），只读本机账号文件、不改任何配置。
-
-被降级了怎么办：**换 `deepseek-v4-pro-external`（卡片上的 `deepseek-v4-1-flash-261017-antidowngrade`）** ——
-那条是固定映射，不受账号级改路由影响。名字里的 `-antidowngrade` 只是显示后缀，上游回的仍是 `261017`。
+`main-auto` 按难度路由、没有固定落点，探针只打印实测值、不断言。
+若某个账号的 `auto` 被换到别的模型，想固定用 DeepSeek 就选 `deepseek-v4.1-flash-external`。
 
 ## 开发
 

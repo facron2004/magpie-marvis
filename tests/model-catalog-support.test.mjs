@@ -3,12 +3,17 @@
 // 背景：用户配置可能因手工配置或陈旧路由包含 `kimi-k2.5`；该槽位实测上游
 // 返回 500，属于 `context.mjs` 的 `isUnavailableModel` 明确判死的**不可用名单**。
 //
+// 0.2.60（2026-12-18 实测）：模型表按实际服务的模型重写，共 8 条：
+//   auto / deepseek-v4.1-flash-external / deepseek-v4.1-flash-official /
+//   deepseek-v4-flash-volcengine / hy4 / hy4-flash / HY-Vision-2.0-instruct / qwen3-vision
+// 同时把 400 的旧槽位（claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 …）加进 denylist。
+//
 // 合并策略（0.2.22 起，**不可用 denylist + 其余保留**）：
-//   · 删 = 只有 `isUnavailableModel` 判为不可用的条目（当前只有 `kimi-k2.5`）
+//   · 删 = 只有 `isUnavailableModel` 判为不可用的条目
 //   · 留 = 其余默认表（TABLE）外条目原样保留 —— TABLE 是**对外展示目录**，
 //     不是上游可用性全集；`app-auto` 等旧真实槽位上游仍 200，不能误删
 //     （见 tests/legacy-model-config.test.mjs）
-//   · 归一 = 能落进 TABLE 的（数字下标 `0`…`7` / 槽位名 / 真实显示名）仍归一成真实显示名
+//   · 归一 = 能落进 TABLE 的（数字下标 `0`…`7` / 槽位名 / 真实显示名 / 旧显示名）仍归一成真实显示名
 //
 // 硬要求（用户指定，不许妥协）：
 //   1. Magpie 的模型**键 / id / name** 必须是真实模型名，绝不能出现内部槽位名 `main-auto`
@@ -30,6 +35,18 @@ import { mergeModels } from "../src/hooks/config.mjs"
 
 const defaults = staticModels()
 const defaultKeys = Object.keys(defaults).sort()
+
+// 0.2.60 的 8 条默认模型（顺序 = TABLE 顺序）
+const MODEL_NAMES = [
+  "auto",
+  "deepseek-v4.1-flash-external",
+  "deepseek-v4.1-flash-official",
+  "deepseek-v4-flash-volcengine",
+  "hy4",
+  "hy4-flash",
+  "HY-Vision-2.0-instruct",
+  "qwen3-vision",
+]
 
 // ── 1. denylist 条目清除 ─────────────────────────────────────────
 
@@ -69,8 +86,20 @@ test("denylist 条目不会被静默改写成 main-auto 或其他真实模型", 
   // 不能凭空多出一个指向 main-auto 的伪造条目
   assert.equal(Object.keys(merged).includes("kimi-k2.5"), false)
   // main-auto 的真实显示名那条只能是默认自带的，不能被当成 kimi 的替身多出来
-  assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto")
+  assert.equal(merged["auto"].apiId, "main-auto")
   assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
+})
+
+test("0.2.60 denylist：0.2.59 的 3 个 400 槽位（claude/gpt）被清除，旧路由不再指向它们", () => {
+  for (const id of ["claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4", "gpt-5.4-2026-03-05"]) {
+    const user = {
+      ...defaults,
+      [id]: { id, name: id, apiId: id, tool_call: true, reasoning: true, limit: { context: 1_000_000 } },
+    }
+    const merged = mergeModels(defaults, user)
+    assert.equal(merged[id], undefined, `${id} 实测 400 无效模型id，必须被清除`)
+    assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
+  }
 })
 
 test("denylist 之外的手工槽位保留：TABLE 是展示目录，不是可用性全集", () => {
@@ -104,11 +133,9 @@ test("真实显示名保留：默认合并后 key、id、name 三者一致且是
     assert.notEqual(model.id, "main-auto", "id 不能是内部槽位名 main-auto")
     assert.notEqual(model.name, "main-auto", "name 不能是内部槽位名 main-auto")
   }
-  assert.equal(
-    merged["deepseek-v4-1-flash-261017"].apiId,
-    "main-auto",
-    "apiId 才允许是上游槽位名 main-auto",
-  )
+  assert.equal(merged["auto"].apiId, "main-auto", "apiId 才允许是上游槽位名 main-auto")
+  assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
+  assert.equal(Object.keys(defaults).length, 8, "0.2.60 对外静态目录 8 条")
 })
 
 test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto，用户字段优先", () => {
@@ -121,10 +148,10 @@ test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto�
   }
   const merged = mergeModels(defaults, user)
   assert.equal(merged["main-auto"], undefined, "不能以 main-auto 作为模型键")
-  const model = merged["deepseek-v4-1-flash-261017"]
-  assert.ok(model, "main-auto 必须归一成 deepseek-v4-1-flash-261017")
-  assert.equal(model.id, "deepseek-v4-1-flash-261017")
-  assert.equal(model.name, "deepseek-v4-1-flash-261017", "name 不能显示成槽位名 main-auto")
+  const model = merged["auto"]
+  assert.ok(model, "main-auto 必须归一成 auto（现在 main-auto 的显示名）")
+  assert.equal(model.id, "auto")
+  assert.equal(model.name, "auto", "name 不能显示成槽位名 main-auto")
   assert.equal(model.apiId, "main-auto", "apiId 保留上游槽位名")
   assert.equal(model.limit.context, 2_000_000, "用户改过的 context 必须保留")
   assert.equal(typeof model.limit.output, "number", "用户没改的 output 不能被吃掉")
@@ -132,11 +159,11 @@ test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto�
 
 test("用户自定义 name 保留，不会被改回默认显示名", () => {
   const user = {
-    "deepseek-v4-1-flash-261017": { id: "deepseek-v4-1-flash-261017", name: "我的 V4.1 Flash" },
+    auto: { id: "auto", name: "我的自动路由" },
   }
   const merged = mergeModels(defaults, user)
-  assert.equal(merged["deepseek-v4-1-flash-261017"].name, "我的 V4.1 Flash")
-  assert.equal(merged["deepseek-v4-1-flash-261017"].id, "deepseek-v4-1-flash-261017")
+  assert.equal(merged["auto"].name, "我的自动路由")
+  assert.equal(merged["auto"].id, "auto")
 })
 
 // ── 3. staticModels() / providerModels() 可见面不含 main-auto ─────
@@ -183,60 +210,105 @@ test("旧数字下标对象键归一成真实显示名（旧路由不回归）",
     "输出不应残留纯数字键",
   )
   assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
-  assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto")
-  assert.equal(merged["HY-Vision-2.0-instruct"].apiId, "hunyuan-turbos-vision")
+  assert.equal(merged["auto"].apiId, "main-auto")
+  assert.equal(merged["HY-Vision-2.0-instruct"].apiId, "HY-Vision-2.0-instruct")
+  assert.equal(merged["qwen3-vision"].apiId, "venus-vision-llm")
 })
 
 test("canonicalModelId / displayModelId 的数字与槽位映射不回归", () => {
   assert.equal(canonicalModelId("0"), "main-auto")
-  assert.equal(canonicalModelId("7"), "hunyuan-turbos-vision")
+  assert.equal(canonicalModelId("7"), "venus-vision-llm")
   assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto")
-  assert.equal(displayModelId("main-auto"), "deepseek-v4-1-flash-261017")
-  assert.equal(displayModelId("deepseek-v4-1-flash-261017"), "deepseek-v4-1-flash-261017")
+  assert.equal(displayModelId("main-auto"), "auto")
+  assert.equal(displayModelId("auto"), "auto")
+  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("hy4"), "hy4")
+  assert.equal(canonicalModelId("hy4-flash"), "hy4-flash")
+  assert.equal(canonicalModelId("HY-Vision-2.0-instruct"), "HY-Vision-2.0-instruct")
 })
 
-// ── 推理挡位：metadata 必须声明，否则 DSH / Codex 的选择器会缺项 ──────────
+// ── 5. 推理挡位：metadata 必须声明，否则 DSH / Codex 的选择器会缺项 ──────────
 //
 // 2026-11-15：DSH 接入页给 DeepSeek 的挡位映射就是 low / high / max
 // （对比 workbuddy 的 `reasoningEfforts: {off, low, high, max}`）。插件不声明
 // `variants` 时，Magpie 只能落到客户端默认值 —— DSH 里 Marvis 的 4.1f 条目
 // 直接没有这组挡位，Codex 目录则生成 low/medium/high/ultra（缺 max）。
 // 直打上游实测：low / high / max 三挡都 200，且推理 token 随挡位递增。
+//
+// 2026-12-18 复测：两条 DeepSeek 4.1f 显式槽位、deepseek-v4-flash-volcengine、
+// hy4、hy4-flash 三挡都 200（reasoning_tokens 随挡位变化）；main-auto 也带三挡。
 
-test("DeepSeek 两条 4.1f 条目声明 low/high/max 三挡（config 形状）", () => {
-  for (const name of ["deepseek-v4-1-flash-261017", "deepseek-v4-1-flash-261017-antidowngrade"]) {
+const EFFORT_MODELS = [
+  "auto",
+  "deepseek-v4.1-flash-external",
+  "deepseek-v4.1-flash-official",
+  "deepseek-v4-flash-volcengine",
+  "hy4",
+  "hy4-flash",
+]
+
+test("六条带 reasoning 的模型声明 low/high/max 三挡（config 形状）", () => {
+  for (const name of EFFORT_MODELS) {
     const model = defaults[name]
     assert.ok(model, `缺少模型：${name}`)
-    assert.deepEqual(Object.keys(model.variants).sort(), ["high", "low", "max"])
+    assert.deepEqual(Object.keys(model.variants).sort(), ["high", "low", "max"], `${name} 挡位不对`)
     for (const effort of ["low", "high", "max"]) {
       assert.equal(model.variants[effort].reasoningEffort, effort, `${name} 的 ${effort} 要映射到自身`)
     }
   }
 })
 
-test("DeepSeek 两条 4.1f 条目在 provider.models 里也带 variants（Codex 目录来源）", () => {
+test("六条带 reasoning 的模型在 provider.models 里也带 variants（Codex 目录来源）", () => {
   const models = providerModels()
-  for (const name of ["deepseek-v4-1-flash-261017", "deepseek-v4-1-flash-261017-antidowngrade"]) {
-    assert.deepEqual(Object.keys(models[name].variants).sort(), ["high", "low", "max"])
+  for (const name of EFFORT_MODELS) {
+    assert.deepEqual(Object.keys(models[name].variants).sort(), ["high", "low", "max"], `${name} 缺 variants`)
   }
 })
 
-test("非推理模型不凭空声明 variants", () => {
-  assert.equal(defaults["HY-Vision-2.0-instruct"].variants, undefined)
-  assert.equal(providerModels()["HY-Vision-2.0-instruct"].variants, undefined)
+test("非推理模型不凭空声明 variants（HY-Vision / qwen3-vision）", () => {
+  for (const name of ["HY-Vision-2.0-instruct", "qwen3-vision"]) {
+    assert.equal(defaults[name].variants, undefined, `${name} 不该有 variants`)
+    assert.equal(providerModels()[name].variants, undefined)
+    assert.equal(defaults[name].reasoning, false)
+    assert.equal(providerModels()[name].capabilities.reasoning, false)
+  }
+})
+
+test("HY-Vision-2.0-instruct 不声明 tool_call（实测不调工具）", () => {
+  assert.equal(defaults["HY-Vision-2.0-instruct"].tool_call, false)
+  assert.equal(providerModels()["HY-Vision-2.0-instruct"].capabilities.toolcall, false)
+  // qwen3-vision 实测能调工具
+  assert.equal(defaults["qwen3-vision"].tool_call, true)
+  assert.equal(providerModels()["qwen3-vision"].capabilities.toolcall, true)
+})
+
+test("0.2.60 的 8 条模型：能力声明与 2026-12-18 实测一致", () => {
+  assert.deepEqual(MODEL_NAMES.sort(), defaultKeys)
+  for (const name of ["auto", "deepseek-v4.1-flash-external", "deepseek-v4.1-flash-official", "deepseek-v4-flash-volcengine", "hy4", "hy4-flash", "HY-Vision-2.0-instruct", "qwen3-vision"]) {
+    assert.ok(defaults[name], `缺模型 ${name}`)
+    assert.equal(defaults[name].attachment, true, `${name} 实测能识图`)
+    assert.equal(defaults[name].modalities.input.includes("image"), true)
+    assert.equal(providerModels()[name].capabilities.attachment, true)
+  }
 })
 
 // ─────────────────────────────────────────────────────────────
 // 自查探针的「应该服务哪个上游模型」（issue #43）
 //
-// 显示名里有**我们加的后缀**（`-antidowngrade`），上游回的 model 从来没有它。
-// 探针若直接拿 DISPLAY_BY_SLOT 比，会把正常的号全判成「被降级」—— 这条锁住那个错误。
+// 0.2.60 起显示名就是实测实际模型名，所以默认 expectedServedModel(slot) = 显示名。
+// 两个例外：main-auto 按难度路由（没有固定落点 → null）、
+// venus-vision-llm 上游实际 id 是 server:279790（显示名取了 qwen3-vision）。
 // ─────────────────────────────────────────────────────────────
 
-test("expectedServedModel：剥掉我们加的显示后缀，未知槽位原样返回", () => {
-  assert.equal(expectedServedModel("main-auto"), "deepseek-v4-1-flash-261017")
-  assert.equal(expectedServedModel("deepseek-v4-pro-external"), "deepseek-v4-1-flash-261017")
-  assert.equal(expectedServedModel("hy3-preview-agent"), "deepseek-v4-flash-ga-260731", "真实模型名原样保留")
+test("expectedServedModel：显示名 = 实测模型名；main-auto 返回 null；venus 映射到 server:279790", () => {
+  assert.equal(expectedServedModel("main-auto"), null, "main-auto 按难度路由，没有固定落点")
+  assert.equal(expectedServedModel("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external")
+  assert.equal(expectedServedModel("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-official")
+  assert.equal(expectedServedModel("deepseek-v4-flash-volcengine"), "deepseek-v4-flash-volcengine")
+  assert.equal(expectedServedModel("hy4"), "hy4")
+  assert.equal(expectedServedModel("hy4-flash"), "hy4-flash")
+  assert.equal(expectedServedModel("HY-Vision-2.0-instruct"), "HY-Vision-2.0-instruct")
+  assert.equal(expectedServedModel("venus-vision-llm"), "server:279790")
   assert.equal(expectedServedModel("not-a-slot"), "not-a-slot")
 })
 
@@ -248,10 +320,15 @@ test("计费价从 magpie 的 models.json 取，不写死在插件里", async ()
   const dir = mkdtempSync(join(tmpdir(), "marvis-prices-"))
   const file = join(dir, "models.json")
   writeFileSync(file, JSON.stringify({
+    "tencent-tokenhub": {
+      models: {
+        "deepseek-v4.1-flash": { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } },
+        hy4: { cost: { input: 0.834, output: 2.501, cache_read: 0.042 } },
+        "hy4-flash": { cost: { input: 0.07, output: 0.281, cache_read: 0.003 } },
+      },
+    },
+    reseller: { models: { "deepseek-v4.1-flash": { cost: { input: 9, output: 9, cache_read: 1 } } } },
     deepseek: { models: { "deepseek-v4-flash": { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } } } },
-    reseller: { models: { "deepseek-v4-flash": { cost: { input: 9, output: 9, cache_read: 1 } } } },
-    anthropic: { models: { "claude-opus-4-6": { cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 } } } },
-    openai: { models: { "gpt-5.4": { cost: { input: 2.5, output: 15, cache_read: 0.25 } } } },
   }))
   const prev = process.env.MAGPIE_MODELS
   process.env.MAGPIE_MODELS = file
@@ -259,13 +336,21 @@ test("计费价从 magpie 的 models.json 取，不写死在插件里", async ()
   try {
     const models = staticModels()
     const runtime = providerModels()
-    assert.equal(models["deepseek-v4-1-flash-261017"].cost.input, 0.15, "同名时用原厂 deepseek，不用更贵的镜像")
-    assert.equal(models["deepseek-v4-1-flash-261017"].cost.cache_read, 0.003)
-    assert.equal(models["claude-opus-4-6"].cost.output, 25)
-    assert.equal(models["gpt-5.4-2026-03-05"].cost.input, 2.5)
-    assert.equal(models["HY-Vision-2.0-instruct"].cost, undefined, "目录里没有的模型不计价，不编一个价")
-    assert.equal(runtime["deepseek-v4-1-flash-261017"].cost.cache.read, 0.003)
-    assert.equal(runtime["claude-opus-4-6"].cost.cache.write, 6.25)
+    // DeepSeek 两条 4.1f 显式槽位用 tencent-tokenhub 的价
+    assert.equal(models["deepseek-v4.1-flash-external"].cost.input, 0.15)
+    assert.equal(models["deepseek-v4.1-flash-external"].cost.cache_read, 0.003)
+    assert.equal(models["deepseek-v4.1-flash-official"].cost.output, 0.6)
+    // volcengine 那条用 deepseek 原厂价
+    assert.equal(models["deepseek-v4-flash-volcengine"].cost.input, 0.15)
+    assert.equal(runtime["deepseek-v4-flash-volcengine"].cost.cache.read, 0.003)
+    // 混元两条
+    assert.equal(models["hy4"].cost.input, 0.834)
+    assert.equal(models["hy4-flash"].cost.output, 0.281)
+    assert.equal(runtime["hy4"].cost.cache.read, 0.042)
+    // 目录里没有的模型不计价，不编一个价
+    assert.equal(models["HY-Vision-2.0-instruct"].cost, undefined)
+    assert.equal(models["qwen3-vision"].cost, undefined)
+    assert.equal(models["auto"].cost, undefined)
   } finally {
     if (prev === undefined) delete process.env.MAGPIE_MODELS
     else process.env.MAGPIE_MODELS = prev
