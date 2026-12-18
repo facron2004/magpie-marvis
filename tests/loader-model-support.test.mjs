@@ -270,7 +270,7 @@ test("4100404 风控 → 503 risk_blocked，文案要说清「换账号没用、
     assert.equal(res.status, 503, "风控是可重试语义，交给宿主重试")
     const out = await res.json()
     assert.equal(out.error.code, "risk_blocked")
-    assert.match(out.error.message, /beacon_wrapper\.dll/, "要说清缺的是 Beacon 现签，不是出口")
+    assert.match(out.error.message, /(本地纯 JS 出票|beacon_wrapper\.dll)/, "要说清当前出票来源，不是出口")
     assert.match(out.error.message, /换账号没用/, "否则用户只会不停地换号")
   } finally {
     s.restore()

@@ -27,13 +27,19 @@ function hex32() {
 }
 
 /**
+ * 官方客户端发 chat 时 `Ual-Access-Login-Type`、ext.qimei36、uskey 票里的 login_type 恒为 `6`
+ * （agent 里的 `LOGIN_TYPE_PC_MARVIS`），与账号是 QQ 还是微信登录无关。
+ */
+const LOGIN_TYPE_PC_MARVIS = "6"
+
+/**
  * 本次请求的 Marvis 上下文。
  *
  * 每次调用都生成新的 conv / resp / nonce；同一请求内 busInfo 与后续请求头共用这一份，
  * 不能中途再生成第二套，否则 uskey 与头对不上。
  *
  * @param {{ openid?: string }} acct
- * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, nonce?: string, loginType?: string }} [opts]
+ * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, nonce?: string }} [opts]
  */
 export function requestIdentity(acct, opts = {}) {
   const agentTag = opts.agentTag || process.env.MARVIS_AGENT_TAG || "main"
@@ -42,7 +48,9 @@ export function requestIdentity(acct, opts = {}) {
   const conversationId = opts.conversationId || `conv_${hex32()}`
   const responseId = opts.responseId || `resp_${hex32()}`
   const nonce = opts.nonce || randomUUID()
-  const loginType = String(opts.loginType || acct?.loginType || process.env.MARVIS_LOGIN_TYPE || "2")
+  // ⚠ 只认 `6`：账号自己的 QC/WX 码（1/2）是**登录态**的类型，拿它发 chat 会让 uskey 票
+  //   和 Ual-Access-Login-Type 绑错身份 → 4100404 风控（2026-12-17 实测：改成 6 才过风控）。
+  const loginType = String(process.env.MARVIS_LOGIN_TYPE || LOGIN_TYPE_PC_MARVIS)
   const busInfo = [
     `marvisAgentTag=${agentTag}`,
     `marvisConversationID=${conversationId}`,
@@ -71,24 +79,31 @@ export async function marvisExt(acct, identity) {
   const qimei = qimei36({
     guid: acct?.guid ?? "",
     login_openid: acct?.openid ?? "",
-    login_type: identity?.loginType ?? "6",
+    // SDK 侧用**账号自己的** QC/WX 码（1/2），别用 chat 的 `6` —— 见 fingerprint.mjs uskeyOf 的说明
+    login_type: acct?.loginType ?? identity?.loginType ?? "6",
   })
 
   const ext = {
     ...(qimei ? { qimei36: qimei } : {}),
     osVersion: process.env.MARVIS_OS_VERSION || "Windows-10-10.0.26200",
     guid: acct?.guid ?? "",
+    // ⚠ 官方 ext 里**没有 originOpenID**（2026-12-17 从 MarvisAgent 内存抓到的真实 ext 逐字段核对：
+    //   qimei36 / osVersion / guid / uskey / nonce / reqScene / taskType / clientVersion /
+    //   clientPlatform / clientPlatformVersion / [subScene] / isIoa）。上游按字面字符串校验，
+    //   多一个字段同样会被判风控（403 4100404）——originOpenID 只在 uskey 票的 businfo 里。
     uskey,
     nonce: identity.nonce,
-    reqScene: 1,
+    // 主 chat 是 0；memory 那类子场景才是 1（官方样本：主 chat reqScene 0，mem_episode_* reqScene 1）
+    reqScene: Number(process.env.MARVIS_REQ_SCENE ?? 0),
     taskType: "user",
-    clientVersion: process.env.MARVIS_CLIENT_VERSION || "1.60.3800.92",
+    // ⚠ clientVersion 是 **agent 版本**（1.60.3800.870），clientPlatformVersion 才是 app 版本（1.60.3800.92）
+    clientVersion: process.env.MARVIS_CLIENT_VERSION || "1.60.3800.870",
     clientPlatform: process.env.MARVIS_CLIENT_PLATFORM || "Windows",
     clientPlatformVersion: process.env.MARVIS_CLIENT_PLATFORM_VERSION || "1.60.3800.92",
+    // ⚠ subScene 必须在 isIoa **前面**：上游按 ext 的字面顺序校验，顺序错了会被判风控。
+    ...(process.env.MARVIS_SUB_SCENE ? { subScene: process.env.MARVIS_SUB_SCENE } : {}),
     isIoa: false,
   }
-  const subScene = process.env.MARVIS_SUB_SCENE
-  if (subScene) ext.subScene = subScene
   return JSON.stringify(ext)
 }
 
@@ -114,8 +129,9 @@ export async function llmHeaders(acct, opts = {}) {
     "X-Stainless-Runtime-Version": "3.11.9",
     "X-Stainless-Async": "async:asyncio",
     "X-Stainless-Raw-Response": "true",
-    "X-Stainless-Read-Timeout": "600.0",
-    "X-Stainless-Retry-Count": "0",
+    // 官方（openai SDK 2.32.0）这两个头是小写
+    "x-stainless-read-timeout": "600.0",
+    "x-stainless-retry-count": "0",
     Authorization: "Bearer placeholder",
     "Ual-Access-Openid": acct.openid,
     "Ual-Access-Access-Token": acct.accessToken,
@@ -126,7 +142,7 @@ export async function llmHeaders(acct, opts = {}) {
     "Marvis-Conversation-ID": identity.conversationId,
     "Marvis-Response-ID": identity.responseId,
     "Marvis-Scene": identity.scene,
-    "Marvis-Model-Level": "1",
+    // ⚠ 官方请求头里没有 Marvis-Model-Level（2026-12-17 线格式抓包核对），多发会被判风控
     "Marvis-Protocol-Version": "1000",
     "X-Device-GUID": acct.guid ?? "",
     "Ual-Access-MarvisExt": ext,

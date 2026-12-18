@@ -27,6 +27,7 @@ import {
   shimErrorText,
   shimStatus,
 } from "./beacon-shim.mjs"
+import { mintUskey } from "./local-uskey.mjs"
 
 const require = createRequire(import.meta.url)
 
@@ -63,6 +64,7 @@ let warnedRandom = false
 /** 上一张票的来源：napi=官方 SDK 现签 / shim=C 桥 / random=随机兜底 / external=外部服务 */
 let lastTicketSource = "none"
 let warnedNative = false
+let warnedLocal = false
 
 function warnOnce(msg) {
   if (warnedNative) return
@@ -407,6 +409,7 @@ export function sdkDeviceGuid() {
  */
 /**
  * 上一张 uskey 的来源（诊断用）：
+ *   local   —— 纯 JS 本地签票（MiraiHub 算法，AES-128-CBC + TEA；2026-12-18 实测唯一能过）
  *   napi    —— 官方 Beacon SDK 现签（带账号身份绑定）
  *   shim    —— C 桥直调 beacon_wrapper.dll（拿不到 setLoginIdentity，票里无账号绑定）
  *   random  —— 随机兜底（上游必 4100404）
@@ -416,6 +419,38 @@ export function ticketSource() {
   return lastTicketSource
 }
 
+/**
+ * 纯 JS 本地签一张 uskey（不需要任何 DLL / 外部服务）。
+ *
+ * 2026-12-18 实测：官方 beacon_napi / beacon_wrapper 现签出来的 524 字符票
+ * 被上游 4100404 拒；同一请求只把 uskey 换成这份本地签的 504 字符票 → 200。
+ * 说明上游已经不再认客户端 SDK 这条出票路径，只认这种 504 字符格式。
+ * 票绑定 qimei36 + busInfo（conv/resp/scene/model/nonce/originOpenID），每次现签。
+ *
+ * @param {string} busInfo
+ * @returns {string} 504 字符 uskey；qimei36 不可用或签名失败时返回空串
+ */
+function localTicket(busInfo) {
+  const qimei = qimei36()
+  if (!/^[0-9a-f]{36}$/i.test(qimei)) {
+    if (!warnedLocal) {
+      warnedLocal = true
+      warnOnce("没有可用的 qimei36，无法本地签 uskey（尝试 native/ 里的 qimei36.txt 或 MARVIS_QIMEI36）")
+    }
+    return ""
+  }
+  try {
+    const ticket = mintUskey(qimei, busInfo)
+    if (ticket) return ticket
+  } catch (err) {
+    if (!warnedLocal) {
+      warnedLocal = true
+      warnOnce(`本地签 uskey 失败：${err?.message ?? err}`)
+    }
+  }
+  return ""
+}
+
 export async function uskeyOf(acct = {}, identity = {}) {
   const busInfo = String(identity.busInfo || "")
   if (!busInfo) throw new Error("uskeyOf 需要 identity.busInfo（请求上下文不能为空）")
@@ -423,7 +458,16 @@ export async function uskeyOf(acct = {}, identity = {}) {
   const common = {
     guid: String(acct.guid ?? ""),
     login_openid: String(acct.openid ?? ""),
-    login_type: String(identity.loginType ?? process.env.MARVIS_LOGIN_TYPE ?? "6"),
+    // ⚠ SDK 侧的登录方式是**账号自己的** QC/WX 码（1/2，setLoginIdentity 再转成 QC/WX 词），
+    //   不是 chat header / ext / businfo 里的 `6`（LOGIN_TYPE_PC_MARVIS）。两边混用会让票绑错身份
+    //   → 4100404（2026-12-17 实测：官方 beacon 上报里 login_type 是 "QC"）。
+    login_type: String(acct.loginType ?? identity.loginType ?? process.env.MARVIS_LOGIN_TYPE ?? "6"),
+  }
+
+  // ⓪ 纯 JS 本地签（默认，2026-12-18 起唯一实测能过上游的路径）
+  if (process.env.MARVIS_USKEY_LOCAL !== "0") {
+    const local = localTicket(busInfo)
+    if (local) { lastTicketSource = "local"; return local }
   }
 
   // ① 官方 Beacon SDK（beacon_napi.node）—— 唯一能调用 setLoginIdentity 的通道。
@@ -503,6 +547,7 @@ export function fingerprintStatus() {
 
 /** 给用户看的说明 */
 export function fingerprintHint() {
+  if (process.env.MARVIS_USKEY_LOCAL !== "0") return "使用本地纯 JS 出票（504 字符 uskey，无需 native/ DLL）"
   if (shimAvailable()) return "直调 native/beacon_wrapper.dll 现签设备指纹（beacon_shim 桥）"
   if (usingNativeFingerprint()) return "使用 native/ 里的 Beacon SDK 现签设备指纹"
   if (uskeyUrl()) return "使用外部出票服务（MARVIS_USKEY_URL / native/uskey-url.txt）"

@@ -100,6 +100,14 @@ const TABLE = [
   //   前三个实测**全部**路由到 `deepseek-v4-1-flash-261017`，和 main-auto 一模一样，
   //   列出来只会在列表里重复 4 条同名模型。main-auto 是主对话槽位，最稳定，留它一个。
   //
+  // ⚠ 2026-12-17 实测（换账号后逐槽位打上游）：
+  //   main-auto / deepseek-v4-pro-external → deepseek-v4-1-flash-261017 或 deepseek-v4.1-flash-external
+  //     （两者在服务端轮换，所以「实际服务哪个」不固定，自查只认响应体里的 model）；
+  //   hy3-preview-agent → deepseek-v4-flash-ga-260731；hy3-preview-agent-real → hy4-flash；
+  //   hunyuan-turbos-vision → HY-Vision-2.0-instruct；
+  //   app-auto → deepseek-v4.1-flash-official、file-auto → deepseek-v4.1-flash-external（没对外暴露）；
+  //   claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 → 上游回 **400 无效模型id**（该账号无这三个槽位）。
+  //
   // 已移除（上游 400 无效模型id / 500 / 空响应，不是我们这边的问题）：
   //   glm-5v-turbo-thinking · claude-opus-4-6-thinking · memory-compress · profile-request-placeholder
   //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
@@ -123,7 +131,9 @@ const TABLE = [
   ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true, catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
 
   // ── 其他厂商 ─────────────────────────────────────────────────
-  ["hy3-preview-agent-real", "hy3", 1_000_000, { reasoning: true, tools: true, catalog: ["hy3"] }],
+  // ⚠ 2026-12-17 实测：`hy3-preview-agent-real` 现在回的是 **hy4-flash**（不是 hy3）。
+  //   显示名跟着实际值走，否则卡片上写的名字和真实服务的模型对不上。
+  ["hy3-preview-agent-real", "hy4-flash", 1_000_000, { reasoning: true, tools: true, catalog: ["hy4-flash", "hy3"] }],
   ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-sonnet-4-6", "claude-sonnet-4-6"] }],
   ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["anthropic/claude-opus-4-6", "claude-opus-4-6"] }],
   ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true, catalog: ["openai/gpt-5.4", "gpt-5.4"] }],

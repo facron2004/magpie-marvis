@@ -19,6 +19,9 @@ import assert from "node:assert/strict"
 import { methods } from "../src/hooks/methods.mjs"
 import { pastedInputOf } from "../src/marvis/login.mjs"
 
+// 微信授权页需要 appid；CI 里没有本机 native/wx-appid，用测试值即可（只拼 URL，不发请求）。
+process.env.MARVIS_WX_APP_ID ||= "wx-test-app"
+
 const CODE = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
 const OAUTH_PATH = "/marvis_client_login/marvis_oauth"
 

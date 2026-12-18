@@ -3,7 +3,7 @@
 // 这里只做四件事：
 //   1. 每次请求**现签一个 uskey**（同一 uskey 只给 2 次，第 3 次 403）
 //   2. 换成这个账号的 Ual-Access-* 头（模型网关不认 Bearer，只认这套）
-//   3. 把「模型不可用」翻成 404、「登录失效」翻成 401 + X-Magpie-Sign-In: expired
+//   3. 模型不可用回 404，可续期的 401 先交给宿主，确认失效才标记 expired
 //   4. **把 Response 原样交回去** —— 绝不在 fetch 里读流（读了就是「只有第一段就结束」）
 //
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
@@ -13,6 +13,7 @@ import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, is
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ticketSource } from "../marvis/fingerprint.mjs"
 import {
+  DEFAULT_AUTH_COOLDOWN_MS,
   deviceCooldownRemainingMs,
   accountCooldownRemainingMs,
   noteDeviceRisk,
@@ -34,7 +35,7 @@ import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 const MODEL_ISSUE =
   /model.*not (found|exist|allowed|available)|no such model|不支持.*模型|模型.*(不存在|未开通|不可用)|无效模型\s*id|4130001|4100402/i
 
-/** 风控（uskey 配额用完 / 缺 MarvisExt）—— 可重试，但要换新 uskey */
+/** 上游明确拒绝请求时停止重试，不能据此推断设备或账号的状态。 */
 const RISK_BLOCK = /4100404|风控拦截/
 
 /** 登录态过期 */
@@ -476,7 +477,7 @@ export function loaderHook(input, options = {}) {
         /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
         const normalizeStreaming = (res) => {
           const ct = res.headers.get("content-type") ?? ""
-          if (res.body && !/event-stream/i.test(ct)) {
+          if (requestJson?.stream === true && res.body && !/event-stream/i.test(ct)) {
             const headers = new Headers(res.headers)
             headers.set("content-type", "text/event-stream; charset=utf-8")
             return new Response(res.body, { status: res.status, headers })
@@ -546,7 +547,8 @@ export function loaderHook(input, options = {}) {
         }
 
         const isContentFilter = (res, bodyText) =>
-          res.status === 403 && /非法请求|permission_error/i.test(bodyText)
+          res.status === 403 && !RISK_BLOCK.test(bodyText) && !AUTH_EXPIRED.test(bodyText) &&
+          /非法请求|permission_error/i.test(bodyText)
 
         /**
          * 内容过滤 403：换首行、再抹掉 system 里的身份词、最后把最后一版原样再打一次
@@ -576,7 +578,7 @@ export function loaderHook(input, options = {}) {
           for (const payload of payloads) {
             try {
               const retry = await callUpstream(payload)
-              if (retry.ok) return { response: normalizeStreaming(retry) }
+              if (retry.ok) return { response: retry }
               const bodyText = await readErrorText(retry)
               if (!isContentFilter(retry, bodyText)) return { response: retry, text: bodyText }
             } catch {
@@ -658,24 +660,18 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
-        // ⚠ ① 设备级冷却：这台电脑的 Marvis 设备指纹被上游判了风控。
-        //   风控是**按设备**的（同一台设备的所有账号一起进，换账号绕不过去），
-        //   所以冷却期间**所有账号都不出网** —— 继续打只会把窗口拖得更长。
+        // 共用设备的请求一起暂停。这个时间是插件的退避策略，腾讯没有提供解封时间。
         const devCoolMs = deviceCooldownRemainingMs(creds.guid)
         if (devCoolMs > 0) {
-          // 503 = 可重试：DSH 会退避后重试（403 会让它直接停任务）。
-          // 期间**不出网**，所以重试不会碰上游、不会延长风控窗口。
           return errorResponse(
             503,
             "device_cooling",
-            `腾讯 Marvis TENCENT: 本机 Marvis 设备处于上游风控冷却期（约 ${minutesLeft(devCoolMs)} 分钟后自动恢复）——` +
-              `风控是按设备判的，换账号也绕不过去，所以期间不再出网（继续打会延长风控窗口）。` +
-              `这期间可以用别的供应商（raccoon / doubao / workbuddy 等），到点后插件会自动恢复。`,
-            { "Retry-After": String(Math.max(30, Math.ceil(devCoolMs / 1000))) },
+            `Marvis 上次返回 4100404。插件暂停向该设备对应的模型网关发送请求，约 ${minutesLeft(devCoolMs)} 分钟后可重试。`,
+            { "Retry-After": String(Math.ceil(devCoolMs / 1000)) },
           )
         }
         // ⚠ ② 账号级跳过：这个账号登录态刚失效，别每次请求都白花一次上游尝试。
-        const acctCoolMs = accountCooldownRemainingMs(PROVIDER, creds.openid)
+        const acctCoolMs = accountCooldownRemainingMs(PROVIDER, creds.openid, creds.accessToken)
         if (acctCoolMs > 0) {
           return errorResponse(
             401,
@@ -696,99 +692,58 @@ export function loaderHook(input, options = {}) {
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
+        // 所有最终响应共用错误分流。后续请求也可能返回登录失效或风控。
+        let text = response.ok ? "" : await readErrorText(response)
+        if (isContentFilter(response, text)) {
+          const recovered = await recoverContentFilter(requestJson)
+          if (!recovered?.response) {
+            return errorResponse(503, "content_filtered", CONTENT_FILTER_HINT)
+          }
+          response = recovered.response
+          text = recovered.text ?? ""
+        }
         if (response.ok) {
-          clearCooldown(PROVIDER, creds.openid, creds.guid)
+          clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
           return normalizeStreaming(response)
         }
-
-        // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
-        let text = ""
-        try {
-          text = await response.clone().text()
-        } catch {
-          /* 读不出来就按状态码判 */
+        if (RISK_BLOCK.test(text)) {
+          const src = ticketSource()
+          const coolMs = noteDeviceRisk(creds.guid)
+          // 仅报告预先定义的路径、槽位和状态。账号侧限制、客户端限制等无法从 4100404 区分。
+          const endpoint = url.match(/\/(chat\/completions|messages|responses)\b/)?.[1] ?? "unknown"
+          const model = requestJson?.model
+          const slot = Object.hasOwn(DISPLAY_BY_SLOT, model) ? model : "unknown"
+          const mode = requestJson?.stream === true ? "stream" : "json"
+          const hint = src === "local"
+            ? "已用本地纯 JS 出票（504 字符票）。持续失败可向 Marvis 反馈。"
+            : src === "napi" || src === "shim"
+              ? "本机 Beacon 组件（beacon_wrapper.dll）可用。持续失败可向 Marvis 反馈。"
+              : "请检查本机 Beacon 组件（beacon_wrapper.dll）是否可用。"
+          return errorResponse(
+            503,
+            "risk_blocked",
+            `上游 HTTP ${response.status}，4100404 请求被风控拦截（${endpoint}，${slot}，${mode}）。` +
+              `插件暂停同设备请求约 ${minutesLeft(coolMs)} 分钟，暂停期间换账号没用。${hint}`,
+            { "Retry-After": String(Math.max(30, Math.ceil(coolMs / 1000))) },
+          )
         }
-
         if (AUTH_EXPIRED.test(text) || response.status === 401) {
-          noteAccountAuth(PROVIDER, creds.openid)
+          // Magpie staleAccess 只处理不带 X-Magpie-Sign-In 的 401。
+          // 宿主持有续期锁，fetch 内不自行刷新、不重放原请求。
+          const renewedAt = Number(auth.metadata?.renewedAfter401At || 0)
+          const now = Date.now()
+          if (auth.type === "oauth" && auth.refresh && Number(auth.expires) > now &&
+              now - renewedAt >= DEFAULT_AUTH_COOLDOWN_MS) {
+            return errorResponse(401, "access_expired", "Marvis 访问凭据失效，Magpie 将在下次请求前尝试续期。")
+          }
+          noteAccountAuth(PROVIDER, creds.openid, creds.accessToken)
           return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
             "X-Magpie-Sign-In": "expired",
           })
         }
-        if (RISK_BLOCK.test(text)) {
-          // ⚠ 必须区分两种完全不同的 4100404，否则会把人引到错误的修复上：
-          //   ① 票是随机的 → 插件没出到票（native/ 缺失/加载失败）→ 去装 native/；
-          //   ② 票已按官方 SDK 现签，且设备 guid / openid / login_type 与账号一致
-          //      → 上游**账号侧风控**（腾讯的「异常调用」识别），改插件没有用。
-          const src = ticketSource()
-          const signed = src === "napi" || src === "shim"
-          const message = signed
-            ? "上游风控拦截（设备/账号侧）：uskey 已由官方 Beacon SDK（native/ 里的 beacon_wrapper.dll / beacon_napi.node）按本次请求上下文现签，"
-              + "设备 guid / openid / login_type 都与账号一致，仍被 4100404 拦下 —— "
-              + "这是上游对这台设备（或该账号）的风控，不是插件配置问题，改插件无效，换账号没用。"
-              + "处理：① 等风控窗口过去后重试；② 临时把该模型路由到别的供应商；"
-              + "③ 若长期不恢复，在 Marvis 客户端「头像 → 问题反馈」里申诉。"
-              + `（票据来源：${src}）原始返回：${text.slice(0, 300)}`
-            : "上游风控拦截：uskey 没有按本次请求上下文用 Beacon SDK 现签（不是登录失效，也不是密钥错）。"
-              + "请把官方客户端的 beacon_wrapper.dll / beacon_sdk.dll / qimei.dll 放到插件 native/，"
-              + "并带上 beacon_napi.node（只有它能绑定登录身份）。"
-              + "没有这套文件时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
-              + `（票据来源：${src}）原始返回：${text.slice(0, 300)}`
-          // ⚠ 用 403 而不是 503：503 = 「可重试」，magpie 会不停重试同一个账号 ——
-          //   而风控是**账号侧**的（请求越密，风控窗口越长），重试只会把账号压死在风控里。
-          //   403 + X-Magpie-Sign-In 让 magpie 换账号 / 停下来，而不是继续打。
-          const coolMs = noteDeviceRisk(creds.guid)
-          // ⚠ 503 而不是 403：403 会让 DSH 直接停任务，503 才是「可重试」。
-          //   真正的稳定靠**冷却**：接下来一段时间不再出网打这台设备，
-          //   否则请求越密、账号/设备的风控窗口越长（实测能把账号压死一整天）。
-          return errorResponse(
-            503,
-            "risk_blocked",
-            message +
-              `（本机设备已进入风控冷却，约 ${minutesLeft(coolMs)} 分钟内不再出网 —— 风控按设备判，换账号没用；` +
-              `这段时间请改用别的供应商，到点后插件会自动恢复）`,
-            { "Retry-After": String(Math.max(30, Math.ceil(coolMs / 1000))) },
-          )
-        }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
           // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
           return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
-        }
-        // ⚠ 403 +「非法请求」一律按内容过滤处理，**不再看是否命中已知指纹**。
-        //   理由：上游的指纹在持续扩大（英文 → 中文 → 还没见过的写法），按指纹判定永远漏；
-        //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
-        //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
-        if (isContentFilter(response, text)) {
-          // DSH 把 HTTP 403 当成任务失败、直接停。内容过滤经常是偶发的，
-          // 在插件里换首行 / 抹掉 system 身份词 / 再打一次，尽量直接还给 200。
-          const recovered = await recoverContentFilter(requestJson)
-          if (recovered?.response) {
-            if (recovered.response.ok) return recovered.response
-            response = recovered.response
-            text = recovered.text ?? ""
-            if (!isContentFilter(response, text)) {
-              /* 落到下面的 401 / 风控 / 原样透出 */
-            } else {
-              return errorResponse(
-                503,
-                "content_filtered",
-                CONTENT_FILTER_HINT + " 已在插件内重试仍被拦，按可重试故障返回，宿主再试一次，不要停掉整个任务。",
-              )
-            }
-          } else if (firstLine.mode !== "off") {
-            return errorResponse(
-              503,
-              "content_filtered",
-              CONTENT_FILTER_HINT + " 已在插件内重试仍被拦，按可重试故障返回，宿主再试一次，不要停掉整个任务。",
-            )
-          } else {
-            // 用户把两个开关都关了：不改 body，但也不能回 403，否则 DSH 停任务。
-            return errorResponse(
-              503,
-              "content_filtered",
-              CONTENT_FILTER_HINT + " 按可重试故障返回，宿主再试一次，不要停掉整个任务。",
-            )
-          }
         }
         // 其余原样透出
         return new Response(text || null, {

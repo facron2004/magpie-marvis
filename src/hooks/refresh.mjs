@@ -136,13 +136,16 @@ export function refreshHook() {
       }
       const nickname = profile?.nickname ?? meta.nickname
       const label = accountLabel(nickname, meta.loginType)
+      // 宿主收到未标记的 401 会把 expires 置为 1。只对这种续期记录时间，
+      // 即使服务端原样返回 access，也能防止同一个错误反复触发续期。
+      const renewal = Number(auth.expires) === 1 ? { renewedAfter401At: Date.now() } : {}
       return {
         access,
         refresh: nextRefresh,
         expires: expiresAtOf(info),
         ...(label ? { accountId: label } : {}),
         ...(profile?.avatar ? { avatar: profile.avatar } : {}),
-        metadata: { ...meta, ...(nickname ? { nickname: String(nickname) } : {}) },
+        metadata: { ...meta, ...renewal, ...(nickname ? { nickname: String(nickname) } : {}) },
       }
     })
   }

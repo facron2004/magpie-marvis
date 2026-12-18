@@ -15,15 +15,16 @@
 //
 // 状态落在临时目录（进程重启也还在），按设备 / 账号分别记。
 
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-// 状态文件按**进程**隔离：插件跑在 magpie 的插件宿主进程里，进程内就一直有效；
-// 换进程（magpie 重启）就重新开始 —— 第一次撞到风控会立刻重新记上，
-// 不会因为「重启就忘了」而出现重试风暴。
-// ⚠ 按进程隔离还有一个好处：单元测试之间不会互相污染（测试用假 guid 跑同一个文件）。
-const FILE = process.env.MARVIS_COOLDOWN_FILE || join(tmpdir(), `magpie-marvis-cooldown-${process.pid}.json`)
+// 状态文件**跨进程共享**（固定名）：magpie / 插件宿主重启后，设备冷却和退避轮次都还在。
+// 按进程隔离时，每次重启都会忘掉风控、从第一轮重新打上游 —— 风控窗口只会被拖得更长。
+// 单元测试用 MARVIS_COOLDOWN_DISABLE=1 / MARVIS_COOLDOWN_FILE 隔离，碰不到这个文件。
+// shortcut: 多进程同时写会互相覆盖（读-改-写）；真出现多宿主并发再换文件锁。
+const FILE = process.env.MARVIS_COOLDOWN_FILE || join(tmpdir(), "magpie-marvis-cooldown.json")
 const OLD_PREFIX = "magpie-marvis-cooldown-"
 const OLD_MAX_AGE_MS = 6 * 60 * 60_000
 
@@ -89,7 +90,9 @@ function pruneOldFiles() {
 
 function prune(state, now) {
   for (const [k, v] of Object.entries(state)) {
-    if (!v || typeof v.until !== "number" || v.until <= now) delete state[k]
+    // 到期可以请求，但还要记住轮次。否则另一个账号先回 401 就会重置退避。
+    const retain = v?.kind === "risk" ? MAX_RISK_COOLDOWN_MS : 0
+    if (!Number.isFinite(v?.until) || v.until + retain <= now) delete state[k]
   }
   return state
 }
@@ -100,8 +103,10 @@ export function deviceKey(guid) {
 }
 
 /** 账号级键 */
-export function accountKey(provider, openid) {
-  return "account:" + String(provider ?? "") + ":" + String(openid ?? "")
+export function accountKey(provider, openid, access) {
+  const key = "account:" + String(provider ?? "") + ":" + String(openid ?? "")
+  // 只记失效会话的摘要。续期或重新登录不继承原会话的 401。
+  return access ? key + ":" + createHash("sha256").update(access).digest("hex") : key
 }
 
 /**
@@ -121,10 +126,10 @@ export function deviceCooldownRemainingMs(guid) {
  * @param {string} provider
  * @param {string} openid
  */
-export function accountCooldownRemainingMs(provider, openid) {
+export function accountCooldownRemainingMs(provider, openid, access) {
   if (disabled()) return 0
   const state = prune(readState(), Date.now())
-  const v = state[accountKey(provider, openid)]
+  const v = state[accountKey(provider, openid, access)]
   if (!v) return 0
   return Math.max(0, v.until - Date.now())
 }
@@ -138,8 +143,8 @@ export function noteDeviceRisk(guid) {
   const now = Date.now()
   const state = prune(readState(), now)
   const key = deviceKey(guid)
-  const base = Number(process.env.MARVIS_RISK_COOLDOWN_MS || DEFAULT_RISK_COOLDOWN_MS)
   const prev = state[key]
+  const base = Number(process.env.MARVIS_RISK_COOLDOWN_MS || DEFAULT_RISK_COOLDOWN_MS)
   // 退避：上一轮等了 base*2^(n-1)，这一轮翻倍（封顶 MAX）
   const rounds = prev && prev.rounds ? prev.rounds + 1 : 1
   const ms = Math.min(MAX_RISK_COOLDOWN_MS, base * 2 ** (rounds - 1))
@@ -153,22 +158,24 @@ export function noteDeviceRisk(guid) {
  * @param {string} provider
  * @param {string} openid
  */
-export function noteAccountAuth(provider, openid) {
+export function noteAccountAuth(provider, openid, access) {
   if (disabled()) return 0
   const now = Date.now()
   const state = prune(readState(), now)
   const ms = Number(process.env.MARVIS_AUTH_COOLDOWN_MS || DEFAULT_AUTH_COOLDOWN_MS)
-  state[accountKey(provider, openid)] = { until: now + ms, kind: "auth", at: now }
+  state[accountKey(provider, openid, access)] = { until: now + ms, kind: "auth", at: now }
   writeState(state)
   return ms
 }
 
 /** 请求成功 → 清掉该账号的冷却（设备冷却由成功也一并清） */
-export function clearCooldown(provider, openid, guid) {
+export function clearCooldown(provider, openid, guid, access) {
   if (disabled()) return
   const state = readState()
   let changed = false
-  for (const k of [accountKey(provider, openid), deviceKey(guid)]) {
+  for (const k of [accountKey(provider, openid, access), deviceKey(guid)]) {
+    // 已经在途的成功响应不能取消另一请求刚触发的暂停。
+    if (access && state[k]?.until > Date.now()) continue
     if (k in state) { delete state[k]; changed = true }
   }
   if (changed) writeState(state)

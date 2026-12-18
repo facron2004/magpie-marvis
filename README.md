@@ -1,7 +1,7 @@
 # 腾讯 Marvis · magpie 供应商插件
 
 > 从已暂停维护的 [MYCF711/magpie-marvis](https://github.com/MYCF711/magpie-marvis)（0.2.57，MIT）继续。
-> 2026-11-17 之后上游不再接受随机 uskey，这里用官方 `beacon_wrapper.dll` 按请求现签。
+> 2026-12-18 起用纯 JS 本地签 uskey（504 字符）；官方 Beacon SDK 现签的 524 字符票会被 4100404 拒。
 
 > 非官方插件。Marvis 是腾讯的产品，本插件只是把它自己的模型网关接到 magpie 上，
 > 与腾讯无关。边界见下方「已知边界」。
@@ -69,7 +69,7 @@ Marvis 免费账号 **一个号每天 1000 万计费 token**（`total_tokens`）
 ## 装
 
 ```bash
-magpie plugin add github:facron2004/magpie-marvis-fix
+magpie plugin add github:facron2004/magpie-marvis
 ```
 
 装完在 magpie 设置里 **供应商 → 添加 → 腾讯 Marvis**，选登录方式：
@@ -80,27 +80,24 @@ magpie plugin add github:facron2004/magpie-marvis-fix
   Docker/WSL）时用这条——授权页在你自己的浏览器里打开，登录完把地址栏那条
   `…marvis_oauth?login_type=…&code=…&state=…` 整条粘贴回 magpie 的输入框即可
 
-## 设备指纹（2026-11-17 之后必须用官方 SDK 现签）
+## 设备指纹（2026-12-18 起用纯 JS 本地签 uskey）
 
 `/v1/chat/completions` 会校验 `Ual-Access-MarvisExt.uskey` 是否按**这次请求**的
-`bus_info` 由 Beacon SDK 算出来。没有 SDK 时插件仍会塞一个随机串，但上游直接回
+`bus_info` 现签。随机串、以及官方 Beacon SDK 现签的 524 字符票都会被上游直接回
 `403 {"code":4100404}`。换账号、换网络、改 system 首行都过不了。
 
-官方 Windows 客户端的 `win32-native`（或主程序目录）里有这 3 个 DLL，**没有** `beacon_napi.node`：
+2026-12-18 起插件**默认用纯 JS 本地签**（`src/marvis/local-uskey.mjs`，504 字符）：
+不需要任何 DLL / 外部服务，只要有一个 36 位 hex 的 `qimei36`：
 
-```text
-beacon_wrapper.dll
-beacon_sdk.dll
-qimei.dll
-```
+- `native/qimei36.txt`（或 `native/qimei.txt`）放一个，或
+- 环境变量 `MARVIS_QIMEI36`，或
+- 装了 Marvis 客户端时自动从客户端数据 / Beacon SDK 里读。
 
-把它们放到插件的 `native/`，再编译同目录的桥（与客户端版本无关，升级 DLL 不用改偏移）：
+`qimei36` 只是设备标识，不随账号变；同一台机器的所有账号可以共用。
+算法来自 MiraiHub（MIT），署名与许可全文见 [THIRD-PARTY.md](./THIRD-PARTY.md)。
 
-```bat
-cl /nologo /LD /O2 /W3 native\marvis_beacon_shim.c /Fe:native\beacon_shim.dll /link /MACHINE:X64
-```
-
-`qimei36` 由 `beacon_get_qimei` 读取。这三个 DLL 是腾讯客户端的文件，不随本仓库分发。
+旧的 `beacon_napi.node` / `beacon_wrapper.dll` 现签路径仍在，`MARVIS_USKEY_LOCAL=0` 可回退；
+但 2026-12-18 实测那条路已经出不了能过风控的票。`native/` 里的 DLL 不随本仓库分发。
 
 ## 已知边界
 

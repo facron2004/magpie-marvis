@@ -3,6 +3,20 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.59 — 2026-12-18
+
+**修（4100404 的真根因：官方 Beacon SDK 的 uskey 票已被上游弃用，改成纯 JS 本地签）**
+
+- 2026-12-18 实测：`beacon_napi.node` / `beacon_wrapper.dll` 现签的 524 字符 uskey 一律 `403 {"code":4100404}`；同一账号、同一套请求头，只把 uskey 换成纯 JS 本地签的 504 字符票 → **200**
+- 新增 `src/marvis/local-uskey.mjs`：纯 JS 出票（AES-128-CBC + TEA 双反馈 + 自定义 base64），不需要 DLL / 外部服务；算法来自 MiraiHub（MIT），署名见 `THIRD-PARTY.md`
+- `uskeyOf()` 默认先走本地签（`ticketSource() === "local"`），qimei36 不可用时才回退旧的 Beacon / 外部服务路径；`MARVIS_USKEY_LOCAL=0` 可强制回退
+- 4100404 的错误文案按当前出票来源分流，不再提示去装 `beacon_wrapper.dll`
+- 顺带修掉 12-17 发现的一批问题：`loginType` 恒为 `6`；ext 去掉多余的 `originOpenID`、`reqScene` 默认 0、`clientVersion` 改成 agent 版本；`Ual-Access-*` 头按官方抓包对齐
+- 设备冷却跨进程保留（固定状态文件）并按设备/账号分开记；可续期的 401 先交给宿主续期，确认失效才标 `sign_in_expired`
+- 从本机 Marvis 导入：客户端把 cookie 字段顺序改了（`accesstoken` 在 `openid` 前面）也能读出来；两个账号同时在内存里时取出现次数多的那个
+- `hy3-preview-agent-real` 的显示名跟着实测走：`hy4-flash`（不再是 `hy3`）
+- 测试：新增 `local-uskey` / `desktop-login-state` / `loader-cooldown` 三组；CI 里没有 `native/wx-appid` / `qimei36` 时用测试值，不再因缺本机文件而红
+
 ## 0.2.58 — 2026-11-22
 
 **修（`/v1/chat/completions` 持续 4100404：随机 uskey 不再被上游接受）**
@@ -723,4 +737,3 @@
   现在优先从**同一段内存**里取 `guid=`
 - 去掉 `--disable-blink-features=AutomationControlled`（Edge 会弹「不受支持的命令行标记」警告条），
   改用 CDP `Page.addScriptToEvaluateOnNewDocument` 抹掉 `navigator.webdriver`
-

@@ -30,6 +30,14 @@
 - 许可：MIT
 - 本仓库在其 0.2.57 之上继续维护。协议、登录和模型目录来自该项目，0.2.58 起的 uskey 现签是这里加的。
 
+## MiraiHub
+
+- 仓库：https://github.com/xiaofan6ya/MiraiHub
+- 许可：MIT，Copyright (c) 2026 HanHan666666、Copyright (c) 2026 Chris
+- 本仓库 `src/marvis/local-uskey.mjs` 的 uskey 生成算法（AES-128-CBC + TEA 双反馈 + 自定义 base64）
+  移植自该项目；JS 版取自 https://github.com/try2223/magpie-marvis-2api （MIT）。
+  许可全文与逐项说明见 [THIRD-PARTY.md](./THIRD-PARTY.md)。
+
 ## MYCF711 自有 MIT 插件
 
 - `magpie-magicrew-auth` — https://github.com/MYCF711/magpie-magicrew-auth
