@@ -28,6 +28,7 @@ import {
   shimStatus,
 } from "./beacon-shim.mjs"
 import { mintUskey } from "./local-uskey.mjs"
+import { ensureQimei36Online, qimei36OnlineSync } from "./qimei-online.mjs"
 
 const require = createRequire(import.meta.url)
 
@@ -263,6 +264,14 @@ function detectQimeiFromClient() {
  * @returns {string}
  */
 export function qimei36(common = {}) {
+  const openid = String(common.login_openid ?? "")
+  const mode = String(process.env.MARVIS_QIMEI36_MODE || "").trim().toLowerCase()
+  // 按 openid 的虚拟设备（在线申请，落盘缓存）：MARVIS_QIMEI36_MODE=openid 时优先。
+  // 其它模式下它只作为函数末尾「本地取不到」时的最后兜底。
+  if (openid && mode === "openid") {
+    const online = qimei36OnlineSync(openid)
+    if (online) return online
+  }
   if (qimeiCache) return qimeiCache
   if (externalQimei) return externalQimei
 
@@ -311,6 +320,12 @@ export function qimei36(common = {}) {
   if (fromClient) {
     qimeiCache = fromClient
     return fromClient
+  }
+
+  // 最后兜底：按 openid 在线申请的虚拟设备 qimei36（缓存命中；首次由 uskeyOf 异步申请）
+  if (openid) {
+    const online = qimei36OnlineSync(openid)
+    if (online) return online
   }
   return ""
 }
@@ -430,8 +445,8 @@ export function ticketSource() {
  * @param {string} busInfo
  * @returns {string} 504 字符 uskey；qimei36 不可用或签名失败时返回空串
  */
-function localTicket(busInfo) {
-  const qimei = qimei36()
+function localTicket(busInfo, common = {}) {
+  const qimei = qimei36(common)
   if (!/^[0-9a-f]{36}$/i.test(qimei)) {
     if (!warnedLocal) {
       warnedLocal = true
@@ -464,9 +479,20 @@ export async function uskeyOf(acct = {}, identity = {}) {
     login_type: String(acct.loginType ?? identity.loginType ?? process.env.MARVIS_LOGIN_TYPE ?? "6"),
   }
 
+  // ⓪ 在线申请 qimei36（按 openid 派生虚拟设备，见 qimei-online.mjs）：
+  //    MARVIS_QIMEI36_MODE=openid → 总是用在线 qimei36（缓存命中 1ms）；
+  //    其它模式 → 本地取不到 qimei36 时兜底尝试一次（失败不抛，走原兜底）。
+  const openid = common.login_openid
+  if (openid) {
+    const qimeiMode = String(process.env.MARVIS_QIMEI36_MODE || "").trim().toLowerCase()
+    if (qimeiMode === "openid" || !qimei36(common)) {
+      await ensureQimei36Online(openid)
+    }
+  }
+
   // ⓪ 纯 JS 本地签（默认，2026-12-18 起唯一实测能过上游的路径）
   if (process.env.MARVIS_USKEY_LOCAL !== "0") {
-    const local = localTicket(busInfo)
+    const local = localTicket(busInfo, common)
     if (local) { lastTicketSource = "local"; return local }
   }
 
