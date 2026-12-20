@@ -1,4 +1,4 @@
-// tests/qimei-online.test.mjs —— 纯 JS 在线申请 qimei36（按 openid 派生虚拟设备）
+﻿// tests/qimei-online.test.mjs —— 纯 JS 在线申请 qimei36（按 openid 派生虚拟设备）
 //
 // 全部离线：只测 MAC 派生 / 缓存 / qimei36() 取值 / uskeyOf 用上在线 qimei36，
 // 不向 snowflake.qq.com 发网络请求（申请失败/成功都由真实环境验证过）。
@@ -52,7 +52,7 @@ test("MARVIS_QIMEI36_MODE=openid：qimei36() 优先用该 openid 的在线虚拟
   withCacheFile({ [OPENID]: { qimei36: Q36 }, [OTHER]: { qimei36: "abcdef0123456789abcdef0123456789abcd" } })
   process.env.MARVIS_QIMEI36_MODE = "openid"
   // 本地真设备指纹也在（模拟装了客户端）：openid 模式下仍应优先在线虚拟设备
-  process.env.MARVIS_QIMEI36 = "fa240161f571eaeb3caed32130001b118804"
+  process.env.MARVIS_QIMEI36 = "111122223333444455556666777788889999"
   try {
     assert.equal(qimei36({ login_openid: OPENID }), Q36)
     assert.equal(qimei36({ login_openid: OTHER }), "abcdef0123456789abcdef0123456789abcd")
@@ -79,3 +79,4 @@ test("uskeyOf 用在线 qimei36 出票：ticketSource=local，票长 504、qimei
     delete process.env.MARVIS_QIMEI36_MODE
   }
 })
+
