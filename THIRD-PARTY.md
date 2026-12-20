@@ -55,6 +55,27 @@ SOFTWARE.
 
 ---
 
+## @zhuweiyou/magpie-marvis-fallback
+
+- **来源**：https://www.npmjs.com/package/@zhuweiyou/magpie-marvis-fallback
+- **许可证**：MIT License
+
+### 使用的部分
+
+| 本仓库路径 | 上游路径 | 用途 |
+|---|---|---|
+| `src/marvis/qimei-client.mjs` | `src/qimei-client.mjs` | 在线申请 qimei36（向 snowflake.qq.com 发加密包） |
+| `src/marvis/qimei-wire.mjs` | `src/qimei-wire.mjs` | 请求字段编码 |
+| `src/marvis/qimei-sign.mjs` | `src/qimei-sign.mjs` | 请求签名（含纯 JS ChaCha20） |
+| `src/marvis/qimei-packet.mjs` | `src/qimei-packet.mjs` | RSA+AES 外层包 |
+| `src/marvis/qimei-protocol.mjs` | `src/qimei-protocol.mjs` | 响应解密解析 |
+| `src/marvis/qimei-default.json` | `src/qimei-default.json` | 申请配置（端点与公钥，不含凭据） |
+
+2026-12-20 起插件新增按 openid 在线申请 qimei36（`src/marvis/qimei-online.mjs` 为封装），
+协议实现取自上述包。
+
+---
+
 ## magpie-marvis（原始插件）
 
 - **来源**：https://github.com/MYCF711/magpie-marvis
