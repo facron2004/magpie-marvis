@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.62 — 2026-12-26
+
+**新（可选自定义 OpenAI-compatible 上游，默认行为不变）**
+
+- 新增 `MARVIS_UPSTREAM_BASE_URL`：把推理请求转发到自建/本机 OpenAI-compatible 网关，例如官方客户端本地网关；不设置时仍走官方 `BASE_V1`
+- 新增可选 `MARVIS_UPSTREAM_API_KEY`、`MARVIS_UPSTREAM_MODEL`、`MARVIS_UPSTREAM_ACCOUNT_HEADER`、`MARVIS_UPSTREAM_ACCOUNT_FIELD`：分别配置自定义上游的 Bearer、模型覆盖、账号 openid 请求头 / JSON 字段；账号字段注入默认关闭，值由当前账号凭据提供，不写死昵称或账号；核心 OpenAI 字段（`model` / `messages` / `input` / `stream` / `tools` 等）一律拒绝
+- 自定义上游分支**完全跳过** Marvis 专用 `Ual-Access-*` / `Marvis-*` / `X-Device-GUID` 头与本地 uskey 出票，只发通用 OpenAI 兼容头、可选 Bearer 和显式配置的账号标识；同时完全隔离官方直连网关的共享设备/账号冷却（不读、不清、不写）
+- `config`、`provider.models` 与 `auth.loader` 统一使用自定义 base；已有 provider 配置里的官方 `api` 会在启用 override 时同步更新；未启用时保持用户原配置
+- 测试：新增 `upstream-override.test.mjs`，覆盖默认不变、自定义上游、账号头/体字段、剥离 Marvis 凭据头、无需 uskey、`/responses` 与 `/models` 路由、非法配置回退
+
 ## 0.2.61 — 2026-12-18
 
 **修（GitHub 源默认安装缺微信 appid，微信登录 / 粘贴回调直接报「未配置」，issue #2）**
