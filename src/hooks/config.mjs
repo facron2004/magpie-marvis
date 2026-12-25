@@ -27,7 +27,7 @@ import {
   PROVIDER,
   PROVIDER_NAME,
   SDK,
-  BASE_V1,
+  upstreamSettings,
   staticModels,
   canonicalModelId,
   displayModelId,
@@ -216,21 +216,24 @@ export function configHook() {
   return async (cfg) => {
     cfg.provider ??= {}
     const existing = cfg.provider[PROVIDER]
+    const upstream = upstreamSettings()
+    const baseURL = upstream.baseURL
 
     if (!existing) {
       cfg.provider[PROVIDER] = {
         name: PROVIDER_NAME,
         npm: SDK,
-        api: BASE_V1,
+        api: baseURL,
         models: staticModels(),
       }
       return
     }
 
-    // 已有配置：只补缺，用户改过的优先
+    // 已有配置：一般只补缺；显式启用自定义上游时，api 必须跟随 env，避免目录/请求基址不一致
     existing.name ??= PROVIDER_NAME
     existing.npm ??= SDK
-    existing.api ??= BASE_V1
+    if (upstream.enabled) existing.api = baseURL
+    else existing.api ??= baseURL
     existing.models = mergeModels(staticModels(), existing.models)
   }
 }

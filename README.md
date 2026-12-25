@@ -146,6 +146,38 @@ magpie plugin add github:facron2004/magpie-marvis
 > 两个开关都带 `placement: "top"`，所以画在**账号下面、路由上面**（magpie #5269）。
 > 面板（输入框）没有位置字段，只能追加在编辑器末尾；想让它也置顶需要 magpie 上游支持。
 
+## 自定义上游（可选）
+
+默认不设置任何 `MARVIS_UPSTREAM_*` 时，插件仍直连官方 `https://yybadaccess.3g.qq.com/v1`。
+如果本机有官方客户端网关、企业代理或其他 OpenAI-compatible 中转，可以显式改走它：
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `MARVIS_UPSTREAM_BASE_URL` | 官方 `BASE_V1` | 自定义 base（要含版本路径，例如 `http://127.0.0.1:18080/v1`） |
+| `MARVIS_UPSTREAM_API_KEY` | 空 | 可选；自定义上游的 `Authorization: Bearer …` |
+| `MARVIS_UPSTREAM_MODEL` | 空 | 可选；发往自定义上游前覆盖请求体里的 `model` |
+| `MARVIS_UPSTREAM_ACCOUNT_HEADER` | 空 | 可选；把当前账号 openid 放进这个请求头 |
+| `MARVIS_UPSTREAM_ACCOUNT_FIELD` | 空 | 可选；把当前账号 openid 放进请求体这个字段 |
+
+例如，本机网关按请求体里的 `_marvis_openid` 选账号：
+
+```powershell
+$env:MARVIS_UPSTREAM_BASE_URL = "http://127.0.0.1:18080/v1"
+$env:MARVIS_UPSTREAM_API_KEY = "你的本机网关 token"
+$env:MARVIS_UPSTREAM_ACCOUNT_FIELD = "_marvis_openid"
+$env:MARVIS_UPSTREAM_MODEL = "deepseek-v4-1-flash-261017"
+```
+
+安全边界：
+
+- 自定义分支**不会**发送 Marvis 专用的 `Ual-Access-*`、`Marvis-*`、`X-Device-GUID` 头，也不会调用本地 uskey 出票；
+  只保留通用 OpenAI-compatible 头、可选 Bearer 和显式配置的账号标识。不要把 `MARVIS_UPSTREAM_ACCOUNT_HEADER` 设成 `Authorization`。
+- `MARVIS_UPSTREAM_ACCOUNT_FIELD` 会拒绝 `model` / `messages` / `input` / `stream` / `tools` / `temperature` / `max_tokens`
+  等 OpenAI 核心字段，非法值会被忽略，请求不会被改坏。
+- 自定义上游只应指向你信任的本机或自有网关。自定义分支不读取、不写入官方直连网关的共享设备/账号冷却；
+  它返回的 `4100404` 仍会作为 `503 risk_blocked` 报出，但不会污染官方路径的冷却状态。
+- 环境变量在启动 Magpie 的进程里设置；改完需要重启 Magpie 才能让宿主进程看到。
+
 ## 模型表（2026-12-18 实测重写）
 
 模型条目的**显示名 = 上游实际服务的模型名**（响应体 `model` / 响应头 `marvis-actual-model`），
