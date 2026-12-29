@@ -5,6 +5,13 @@
 
 ## 0.2.62 — 2026-12-26
 
+**新（按 openid 在线申请 qimei36：没装客户端也能出票，多账号各自一台虚拟设备，默认行为不变）**
+
+- `qimei36()` 本地取不到时按 openid 派生一台固定虚拟设备（`sha256("marvis-local-mac:" + openid)` 前 6 字节、locally-administered）向 `snowflake.qq.com` 在线申请，按 openid 落盘缓存（默认 `%TEMP%/magpie-marvis-qimei36.json`，`MARVIS_QIMEI36_FILE` 可覆盖）；首次约 300–600ms，之后 1ms（#4 / #5，感谢 @wggggg21）
+- `MARVIS_QIMEI36_MODE=openid`：多账号时每个账号用各自 openid 派生的独立虚拟设备，不再共用本机同一个真设备指纹（#1「多账号仍被风控」）
+- 申请失败后 5 分钟内不再重试（按 openid 记住），并发请求共用一次申请；否则 `snowflake.qq.com` 不可达时每条上游请求都要等满 8s 超时
+- 需要能访问 `snowflake.qq.com`；申请失败仍回退到原有取值顺序（环境变量 → native/ → beacon shim → beacon_napi → 客户端数据目录）
+
 **新（可选自定义 OpenAI-compatible 上游，默认行为不变）**
 
 - 新增 `MARVIS_UPSTREAM_BASE_URL`：把推理请求转发到自建/本机 OpenAI-compatible 网关，例如官方客户端本地网关；不设置时仍走官方 `BASE_V1`

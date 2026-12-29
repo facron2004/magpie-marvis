@@ -80,3 +80,26 @@ test("uskeyOf 用在线 qimei36 出票：ticketSource=local，票长 504、qimei
   }
 })
 
+test("ensureQimei36Online：申请失败后 5 分钟内不重试，并发只申请一次", async () => {
+  const savedFile = process.env.MARVIS_QIMEI36_FILE
+  withCacheFile({})
+  let calls = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("offline")
+  }
+  try {
+    const { ensureQimei36Online } = await import("../src/marvis/qimei-online.mjs")
+    const [a, b] = await Promise.all([ensureQimei36Online(OPENID), ensureQimei36Online(OPENID)])
+    assert.equal(a, "")
+    assert.equal(b, "")
+    assert.equal(calls, 1, "并发两次只发一次申请")
+    assert.equal(await ensureQimei36Online(OPENID), "")
+    assert.equal(calls, 1, "失败后 5 分钟内不再联网（避免每次请求等满 8s 超时）")
+  } finally {
+    globalThis.fetch = realFetch
+    if (savedFile === undefined) delete process.env.MARVIS_QIMEI36_FILE
+    else process.env.MARVIS_QIMEI36_FILE = savedFile
+  }
+})
