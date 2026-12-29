@@ -9,7 +9,7 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
+import { DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, upstreamSettings } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ticketSource } from "../marvis/fingerprint.mjs"
 import {
@@ -390,6 +390,68 @@ function credsOf(auth) {
   }
 }
 
+/**
+ * 自定义上游只替换 base，保留补全端点的后缀与查询串。
+ * 例如 base=http://127.0.0.1:18080/v1、target=.../v1/chat/completions
+ * → http://127.0.0.1:18080/v1/chat/completions。
+ */
+function upstreamRequestUrl(baseURL, target) {
+  try {
+    const parsed = new URL(target)
+    const match = parsed.pathname.match(/\/(chat\/completions|messages|responses)\b(?!\/)/)
+    if (!match) return target
+    return `${baseURL.replace(/\/+$/, "")}/${match[1]}${parsed.search}`
+  } catch {
+    return target
+  }
+}
+
+/** 只在显式配置 MARVIS_UPSTREAM_MODEL 时改写请求体里的 model。 */
+function overrideRequestModel(payload, model) {
+  if (!model) return payload
+  const text =
+    typeof payload === "string"
+      ? payload
+      : Buffer.isBuffer(payload)
+        ? payload.toString("utf8")
+        : ""
+  if (!text) return payload
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return payload
+    parsed.model = model
+    return JSON.stringify(parsed)
+  } catch {
+    return payload
+  }
+}
+
+/** 只在显式配置 MARVIS_UPSTREAM_ACCOUNT_FIELD 时把 openid 写进 JSON 请求体。 */
+function injectRequestField(payload, field, value) {
+  if (!field) return payload
+  const text =
+    typeof payload === "string"
+      ? payload
+      : Buffer.isBuffer(payload)
+        ? payload.toString("utf8")
+        : ""
+  if (!text) return payload
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return payload
+    parsed[field] = value
+    return JSON.stringify(parsed)
+  } catch {
+    return payload
+  }
+}
+
+/** 自定义上游不是 Marvis 官方网关，绝不转发 Marvis 专用鉴权 / 设备头。 */
+function isMarvisOnlyHeader(name) {
+  const key = String(name).toLowerCase()
+  return key.startsWith("ual-access-") || key.startsWith("marvis-") || key === "x-device-guid"
+}
+
 export function loaderHook(input, options = {}) {
   return async (getAuth) => {
     const auth = await getAuth()
@@ -397,9 +459,10 @@ export function loaderHook(input, options = {}) {
     if (!creds.accessToken || !creds.openid) {
       return {}
     }
+    const upstream = upstreamSettings()
 
     return {
-      baseURL: BASE_V1,
+      baseURL: upstream.baseURL,
       apiKey: "placeholder",
       fetch: async (target, init) => {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
@@ -417,27 +480,42 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
-         * 发一次上游请求。**每次都重新签 uskey** —— 它是一次性的：
-         * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
-         * 看起来像另一个故障，排查时会被带偏。
+         * 发一次上游请求。官方路径每次都重新签 uskey（一次性）；
+         * 自定义上游路径不依赖 uskey，避免本机出票失败时把逃生口一起堵死。
          */
         const callUpstream = async (payload) => {
           let headers
+          let requestBody = payload
+          const modelOverride = upstream.enabled ? upstream.model : ""
+          if (modelOverride) {
+            const overridden = overrideRequestModel(payload, modelOverride)
+            if (overridden !== payload) requestBody = overridden
+          }
+          if (upstream.enabled && upstream.accountField) {
+            const injected = injectRequestField(requestBody, upstream.accountField, creds.openid)
+            if (injected !== requestBody) requestBody = injected
+          }
           try {
-            // uskey 必须按本次请求的 model / conv / resp 现签，不能复用上一张票。
-            let payloadModel = DEFAULT_MODEL
-            try {
-              const payloadText =
-                typeof payload === "string"
-                  ? payload
-                  : Buffer.isBuffer(payload)
-                    ? payload.toString("utf8")
-                    : ""
-              if (payloadText) payloadModel = canonicalModelId(JSON.parse(payloadText)?.model) || DEFAULT_MODEL
-            } catch {
-              /* 非 JSON 用默认槽位 */
+            if (upstream.enabled) {
+              headers = { "Content-Type": "application/json" }
+              if (upstream.apiKey) headers.Authorization = `Bearer ${upstream.apiKey}`
+              if (upstream.accountHeader) headers[upstream.accountHeader] = creds.openid
+            } else {
+              // uskey 必须按本次请求的 model / conv / resp 现签，不能复用上一张票。
+              let payloadModel = DEFAULT_MODEL
+              try {
+                const payloadText =
+                  typeof payload === "string"
+                    ? payload
+                    : Buffer.isBuffer(payload)
+                      ? payload.toString("utf8")
+                      : ""
+                if (payloadText) payloadModel = canonicalModelId(JSON.parse(payloadText)?.model) || DEFAULT_MODEL
+              } catch {
+                /* 非 JSON 用默认槽位 */
+              }
+              headers = await llmHeaders(creds, { model: payloadModel, scene: "agent_chat", agentTag: "main" })
             }
-            headers = await llmHeaders(creds, { model: payloadModel, scene: "agent_chat", agentTag: "main" })
           } catch (err) {
             throw new HeaderUnavailable(err?.message ?? String(err))
           }
@@ -452,26 +530,33 @@ export function loaderHook(input, options = {}) {
           if (incoming && typeof incoming.forEach === "function" && !Array.isArray(incoming)) {
             // Headers 实例
             incoming.forEach((value, key) => {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              const lower = String(key).toLowerCase()
+              if (upstream.enabled && isMarvisOnlyHeader(lower)) return
+              if (!oursLower.has(lower)) merged[key] = value
             })
           } else if (Array.isArray(incoming)) {
             for (const [key, value] of incoming) {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              const lower = String(key).toLowerCase()
+              if (upstream.enabled && isMarvisOnlyHeader(lower)) continue
+              if (!oursLower.has(lower)) merged[key] = value
             }
           } else {
             for (const [key, value] of Object.entries(incoming ?? {})) {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              const lower = String(key).toLowerCase()
+              if (upstream.enabled && isMarvisOnlyHeader(lower)) continue
+              if (!oursLower.has(lower)) merged[key] = value
             }
           }
           Object.assign(merged, headers)
-          if (payload !== init?.body) {
+          if (requestBody !== init?.body) {
             // body 变了，长度 / 压缩头必须去掉，让 fetch 重新算
             delete merged["content-length"]
             delete merged["Content-Length"]
             delete merged["content-encoding"]
             delete merged["Content-Encoding"]
           }
-          return fetch(url, { ...init, body: payload, headers: merged })
+          const requestUrl = upstream.enabled ? upstreamRequestUrl(upstream.baseURL, url) : url
+          return fetch(requestUrl, { ...init, body: requestBody, headers: merged })
         }
 
         /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
@@ -660,26 +745,29 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
-        // 共用设备的请求一起暂停。这个时间是插件的退避策略，腾讯没有提供解封时间。
-        const devCoolMs = deviceCooldownRemainingMs(creds.guid)
-        if (devCoolMs > 0) {
-          return errorResponse(
-            503,
-            "device_cooling",
-            `Marvis 上次返回 4100404。插件暂停向该设备对应的模型网关发送请求，约 ${minutesLeft(devCoolMs)} 分钟后可重试。`,
-            { "Retry-After": String(Math.ceil(devCoolMs / 1000)) },
-          )
-        }
-        // ⚠ ② 账号级跳过：这个账号登录态刚失效，别每次请求都白花一次上游尝试。
-        const acctCoolMs = accountCooldownRemainingMs(PROVIDER, creds.openid, creds.accessToken)
-        if (acctCoolMs > 0) {
-          return errorResponse(
-            401,
-            "account_cooling",
-            `腾讯 Marvis TENCENT: 该账号登录态已失效，已跳过（约 ${minutesLeft(acctCoolMs)} 分钟后重试）。` +
-              `期间不再出网打它；可在设置里重新登录，或改用别的账号/供应商。`,
-            { "X-Magpie-Sign-In": "expired" },
-          )
+        // 自定义上游有自己的账号/设备链路，不受官方直连网关的冷却状态影响。
+        if (!upstream.enabled) {
+          // 共用设备的请求一起暂停。这个时间是插件的退避策略，腾讯没有提供解封时间。
+          const devCoolMs = deviceCooldownRemainingMs(creds.guid)
+          if (devCoolMs > 0) {
+            return errorResponse(
+              503,
+              "device_cooling",
+              `Marvis 上次返回 4100404。插件暂停向该设备对应的模型网关发送请求，约 ${minutesLeft(devCoolMs)} 分钟后可重试。`,
+              { "Retry-After": String(Math.ceil(devCoolMs / 1000)) },
+            )
+          }
+          // ⚠ ② 账号级跳过：这个账号登录态刚失效，别每次请求都白花一次上游尝试。
+          const acctCoolMs = accountCooldownRemainingMs(PROVIDER, creds.openid, creds.accessToken)
+          if (acctCoolMs > 0) {
+            return errorResponse(
+              401,
+              "account_cooling",
+              `腾讯 Marvis TENCENT: 该账号登录态已失效，已跳过（约 ${minutesLeft(acctCoolMs)} 分钟后重试）。` +
+                `期间不再出网打它；可在设置里重新登录，或改用别的账号/供应商。`,
+              { "X-Magpie-Sign-In": "expired" },
+            )
+          }
         }
 
         let response
@@ -703,28 +791,33 @@ export function loaderHook(input, options = {}) {
           text = recovered.text ?? ""
         }
         if (response.ok) {
-          clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
+          if (!upstream.enabled) clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
           return normalizeStreaming(response)
         }
         if (RISK_BLOCK.test(text)) {
-          const src = ticketSource()
-          const coolMs = noteDeviceRisk(creds.guid)
+          const src = upstream.enabled ? "custom" : ticketSource()
+          const coolMs = upstream.enabled ? 0 : noteDeviceRisk(creds.guid)
           // 仅报告预先定义的路径、槽位和状态。账号侧限制、客户端限制等无法从 4100404 区分。
           const endpoint = url.match(/\/(chat\/completions|messages|responses)\b/)?.[1] ?? "unknown"
           const model = requestJson?.model
           const slot = Object.hasOwn(DISPLAY_BY_SLOT, model) ? model : "unknown"
           const mode = requestJson?.stream === true ? "stream" : "json"
-          const hint = src === "local"
-            ? "已用本地纯 JS 出票（504 字符票）。持续失败可向 Marvis 反馈。"
-            : src === "napi" || src === "shim"
-              ? "本机 Beacon 组件（beacon_wrapper.dll）可用。持续失败可向 Marvis 反馈。"
-              : "请检查本机 Beacon 组件（beacon_wrapper.dll）是否可用。"
+          const hint = src === "custom"
+            ? "自定义上游模式不读取、也不写入官方直连网关的共享冷却。"
+            : src === "local"
+              ? "已用本地纯 JS 出票（504 字符票）。持续失败可向 Marvis 反馈。"
+              : src === "napi" || src === "shim"
+                ? "本机 Beacon 组件（beacon_wrapper.dll）可用。持续失败可向 Marvis 反馈。"
+                : "请检查本机 Beacon 组件（beacon_wrapper.dll）是否可用。"
+          const cooldownText = upstream.enabled
+            ? "本次请求未修改本地官方冷却状态。"
+            : `插件暂停同设备请求约 ${minutesLeft(coolMs)} 分钟，暂停期间换账号没用。`
           return errorResponse(
             503,
             "risk_blocked",
             `上游 HTTP ${response.status}，4100404 请求被风控拦截（${endpoint}，${slot}，${mode}）。` +
-              `插件暂停同设备请求约 ${minutesLeft(coolMs)} 分钟，暂停期间换账号没用。${hint}`,
-            { "Retry-After": String(Math.max(30, Math.ceil(coolMs / 1000))) },
+              `${cooldownText}${hint}`,
+            coolMs > 0 ? { "Retry-After": String(Math.max(30, Math.ceil(coolMs / 1000))) } : {},
           )
         }
         if (AUTH_EXPIRED.test(text) || response.status === 401) {
@@ -736,7 +829,7 @@ export function loaderHook(input, options = {}) {
               now - renewedAt >= DEFAULT_AUTH_COOLDOWN_MS) {
             return errorResponse(401, "access_expired", "Marvis 访问凭据失效，Magpie 将在下次请求前尝试续期。")
           }
-          noteAccountAuth(PROVIDER, creds.openid, creds.accessToken)
+          if (!upstream.enabled) noteAccountAuth(PROVIDER, creds.openid, creds.accessToken)
           return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
             "X-Magpie-Sign-In": "expired",
           })

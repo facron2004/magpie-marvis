@@ -23,6 +23,127 @@ export const BASE = "https://yybadaccess.3g.qq.com"
 /** 推理 API 基址 —— loader 的 baseURL，SDK 会拼成 <baseURL>/chat/completions */
 export const BASE_V1 = `${BASE}/v1`
 
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const JSON_FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/
+const RESERVED_JSON_FIELDS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "model",
+  "messages",
+  "input",
+  "instructions",
+  "system",
+  "stream",
+  "stream_options",
+  "tools",
+  "tool_choice",
+  "functions",
+  "function_call",
+  "temperature",
+  "top_p",
+  "top_k",
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  "n",
+  "stop",
+  "presence_penalty",
+  "frequency_penalty",
+  "logit_bias",
+  "logprobs",
+  "top_logprobs",
+  "user",
+  "response_format",
+  "seed",
+  "service_tier",
+  "reasoning_effort",
+  "reasoning",
+  "thinking",
+  "modalities",
+  "prediction",
+  "audio",
+  "store",
+  "metadata",
+  "previous_response_id",
+  "parallel_tool_calls",
+  "truncation",
+  "text",
+  "include",
+  "prompt_cache_key",
+  "safety_identifier",
+  "background",
+  "conversation",
+  "echo",
+  "best_of",
+  "suffix",
+])
+const RESERVED_ACCOUNT_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "host",
+  "content-length",
+  "content-type",
+  "accept",
+  "accept-encoding",
+  "user-agent",
+  "cookie",
+  "connection",
+  "transfer-encoding",
+  "upgrade",
+])
+
+function normalizedHttpBase(value) {
+  const raw = String(value ?? "").trim()
+  if (!raw) return ""
+  try {
+    const url = new URL(raw)
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+      return ""
+    }
+    return url.href.replace(/\/+$/, "")
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * 可选的 OpenAI-compatible 上游配置。
+ *
+ * 默认（环境变量都没设置）返回官方 BASE_V1，所有现有请求路径保持不变。
+ * 这是给本机官方客户端网关、企业代理等场景用的逃生口：
+ *   MARVIS_UPSTREAM_BASE_URL       自定义 base URL（含版本路径，例如 .../v1）
+ *   MARVIS_UPSTREAM_API_KEY        可选：发往自定义上游的 Bearer token
+ *   MARVIS_UPSTREAM_MODEL          可选：发往自定义上游前覆盖请求体里的 model
+ *   MARVIS_UPSTREAM_ACCOUNT_HEADER 可选：把当前账号 openid 放进该请求头
+ *   MARVIS_UPSTREAM_ACCOUNT_FIELD  可选：把当前账号 openid 放进请求体该字段
+ *
+ * 值只在进程内使用，不写日志、不写文件。非法值会被忽略并回退默认行为。
+ */
+export function upstreamSettings() {
+  const baseURL = normalizedHttpBase(process.env.MARVIS_UPSTREAM_BASE_URL) || BASE_V1
+  const apiKeyRaw = String(process.env.MARVIS_UPSTREAM_API_KEY ?? "").trim()
+  const modelRaw = String(process.env.MARVIS_UPSTREAM_MODEL ?? "").trim()
+  const headerRaw = String(process.env.MARVIS_UPSTREAM_ACCOUNT_HEADER ?? "").trim()
+  const fieldRaw = String(process.env.MARVIS_UPSTREAM_ACCOUNT_FIELD ?? "").trim()
+  const apiKey = /[\r\n]/.test(apiKeyRaw) ? "" : apiKeyRaw
+  const model = /[\r\n]/.test(modelRaw) ? "" : modelRaw.slice(0, 200)
+  const accountHeader =
+    HEADER_NAME.test(headerRaw) && !RESERVED_ACCOUNT_HEADERS.has(headerRaw.toLowerCase())
+      ? headerRaw
+      : ""
+  const accountField =
+    JSON_FIELD_NAME.test(fieldRaw) && !RESERVED_JSON_FIELDS.has(fieldRaw.toLowerCase()) ? fieldRaw : ""
+  return {
+    enabled: baseURL !== BASE_V1,
+    baseURL,
+    apiKey,
+    model,
+    accountHeader,
+    accountField,
+  }
+}
+
 /** 决定 API 形状：Chat completions */
 export const SDK = "@ai-sdk/openai-compatible"
 
@@ -410,11 +531,12 @@ export function staticModels() {
 export function providerModels() {
   /** @type {Record<string, any>} */
   const out = {}
+  const baseURL = upstreamSettings().baseURL
   for (const [slot, name, context, cap] of TABLE) {
     out[name] = {
       id: name,
       name,
-      api: { id: slot, url: BASE_V1, npm: SDK },
+      api: { id: slot, url: baseURL, npm: SDK },
       status: "active",
       capabilities: {
         reasoning: Boolean(cap.reasoning),
