@@ -86,6 +86,10 @@ export function qimei36OnlineSync(openid) {
   return typeof v === "string" && QIMEI36_RE.test(v) ? v : ""
 }
 
+const RETRY_MS = 5 * 60 * 1000
+const failedAt = new Map()
+const inflight = new Map()
+
 /**
  * 取该 openid 的在线 qimei36（缓存命中直接返回；否则向 snowflake 申请）。
  * 失败返回空串（调用方应回退到本地取值顺序），不抛异常。
@@ -97,17 +101,32 @@ export async function ensureQimei36Online(openid) {
   if (!id) return ""
   const hit = qimei36OnlineSync(id)
   if (hit) return hit
-  const cfg = qimeiConfig()
-  if (!cfg) return ""
+  if (!qimeiConfig()) return ""
+  // uskeyOf 在每条上游请求的热路径上：失败后 5 分钟内不再联网，否则每次请求都要
+  // 等满 8s 超时（snowflake.qq.com 在境外 / 受限网络常不可达）。
+  const last = failedAt.get(id)
+  if (last && Date.now() - last < RETRY_MS) return ""
+  if (inflight.has(id)) return inflight.get(id) // 并发请求共用一次申请
+  const p = requestQimei36(id).finally(() => inflight.delete(id))
+  inflight.set(id, p)
+  return p
+}
+
+async function requestQimei36(id) {
   try {
     const mac = macForOpenid(id)
-    const r = await generateQimei(mac, cfg)
+    const r = await generateQimei(mac, qimeiConfig())
     const q = String(r?.qimei36 || "").trim()
-    if (!QIMEI36_RE.test(q)) return ""
+    if (!QIMEI36_RE.test(q)) {
+      failedAt.set(id, Date.now())
+      return ""
+    }
     loadCache()[id] = { mac, qimei36: q, at: Date.now() }
     saveCache()
+    failedAt.delete(id)
     return q
   } catch {
+    failedAt.set(id, Date.now())
     return ""
   }
 }
@@ -115,4 +134,6 @@ export async function ensureQimei36Online(openid) {
 /** 清空内存里的缓存（测试用；磁盘文件由 MARVIS_QIMEI36_FILE 隔离）。 */
 export function resetQimeiOnlineCache() {
   cache = null
+  failedAt.clear()
+  inflight.clear()
 }
