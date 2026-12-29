@@ -20,7 +20,7 @@ OpenCode —— 不用 API key，用你的 **QQ 或微信** 登录。
 | **流式** | ✅ SSE 逐 token |
 | **思考** | ✅ `reasoning_content` 可见 |
 | **工具调用** | ✅ 完整 function calling |
-| **系统提示词** | ✅ 完全可替换（`messages[0]`） |
+| **系统提示词** | ✅ 完全可替换（出网前 `system` / `developer` 自动转 `user` 角色，正文原样保留） |
 
 ## 计费 / 额度
 
@@ -86,7 +86,7 @@ magpie plugin add github:facron2004/magpie-marvis
 
 `/v1/chat/completions` 会校验 `Ual-Access-MarvisExt.uskey` 是否按**这次请求**的
 `bus_info` 现签。随机串、以及官方 Beacon SDK 现签的 524 字符票都会被上游直接回
-`403 {"code":4100404}`。换账号、换网络、改 system 首行都过不了。
+`403 {"code":4100404}`。换账号、换网络、换提示词都过不了。
 
 2026-12-18 起插件**默认用纯 JS 本地签**（`src/marvis/local-uskey.mjs`，504 字符）：
 不需要任何 DLL / 外部服务，只要有一个 36 位 hex 的 `qimei36`：
@@ -136,8 +136,6 @@ magpie plugin add github:facron2004/magpie-marvis
   模型照常理解（2026-12-25 实测）
 - 若转换后上游仍回 `4100406` / `非法请求`，插件只打一次、返回 HTTP 400 `upstream_request_rejected`（`invalid_request_error`，
   不可重试，不写冷却），不再触发宿主的 7 次重试风暴
-
-> 开关是 magpie 自己的扩展点（`auth.options`，#2038）；现在为空数组。
 
 ## 自定义上游（可选）
 
