@@ -1,6 +1,7 @@
 // 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
 // 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
 process.env.MARVIS_QIMEI36_ONLINE = "0"
+
 import test from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -117,24 +118,47 @@ test("明确的 4100404 优先于 HTTP 401，同设备新会话也暂停", async
   assert.equal(calls, 1)
 })
 
+test("4100406 非法请求不重试、不触发设备冷却或账号失效，后续正常请求可立即发出", async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return calls === 1
+      ? new Response('{"code":4100406,"msg":"非法请求"}', { status: 403 })
+      : new Response("data: OK\n\n")
+  }
+  const first = await chat()
+  assert.equal(first.status, 400)
+  assert.equal((await first.json()).error.code, "upstream_request_rejected")
+  assert.equal(calls, 1, "4100406 不在插件内重发")
+  const second = await chat()
+  assert.equal(second.status, 200)
+  assert.equal(calls, 2, "4100406 不写入冷却，下一次请求正常出网")
+})
+
 test("后续响应出现 4100404 必须停止并记录，不能丢失分类", async () => {
   let calls = 0
   globalThis.fetch = async () => new Response(++calls === 1
     ? '{"code":4100406,"msg":"非法请求"}'
     : '{"code":4100404,"type":"permission_error"}', { status: 403 })
+  // 4100406 不再触发重试，直接改由下一次独立请求打到 4100404
   const first = await chat()
-  assert.equal((await first.json()).error.code, "risk_blocked")
+  assert.equal(first.status, 400)
+  const second = await chat()
+  assert.equal((await second.json()).error.code, "risk_blocked")
   assert.equal((await chat()).status, 503)
   assert.equal(calls, 2)
 })
 
-test("后续响应出现 401 也会标记该会话失效", async () => {
+test("后续响应出现 401 也会标记该会话失效（4100406 本身不误标失效）", async () => {
   let calls = 0
   globalThis.fetch = async () => ++calls === 1
     ? new Response('{"msg":"非法请求"}', { status: 403 })
     : new Response('{"code":4100403}', { status: 401 })
   const first = await chat()
-  assert.equal(first.headers.get("X-Magpie-Sign-In"), "expired")
+  assert.equal(first.status, 400)
+  assert.equal(first.headers.get("X-Magpie-Sign-In"), null, "4100406 不能误标登录失效")
+  const second = await chat()
+  assert.equal(second.headers.get("X-Magpie-Sign-In"), "expired")
   assert.equal((await chat()).status, 401)
   assert.equal(calls, 2)
 })

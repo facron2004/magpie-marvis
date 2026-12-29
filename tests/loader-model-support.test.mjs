@@ -350,8 +350,8 @@ test("上游 5104002 RPC 500 原样透出（不全局映射成 404）", async ()
 // system prompt 含 DSH 标识语句时的 403 诊断（issue #22）
 // ─────────────────────────────────────────────────────────────
 
-test("system prompt 命中 DSH 标识句 + 上游 403 → 改判成可读的 content_filtered", async () => {
-  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+test("上游 403 非法请求（4100406）→ 返回不可重试 400 upstream_request_rejected，不甩锅首行或 QQ 群", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: "非法请求" }))
   try {
     const req = requestFor("auto")
     const body = JSON.parse(req.init.body)
@@ -361,29 +361,32 @@ test("system prompt 命中 DSH 标识句 + 上游 403 → 改判成可读的 con
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
+    assert.equal(s.calls.length, 1, "不再做 3 次改首行重发")
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.equal(sent.messages[0].role, "user", "system 角色转成 user")
+    assert.equal(sent.messages[0].content, "You are an AI agent powered by DeepSeek Harness.", "内容原样保留")
+    assert.equal(res.status, 400, "参数级拒绝返回不可重试 400，避免宿主按 503 重试 7 次")
     const out = await res.json()
-    assert.equal(out.error.code, "content_filtered", "命中标识句时要给出能指路的错误码")
-    assert.match(out.error.message, /QQ 群 451129479/, "要给出拿修复方法的入口")
-    assert.match(out.error.message, /不是密钥或登录问题/, "要纠正「API 密钥无效」这个误导")
+    assert.equal(out.error.code, "upstream_request_rejected")
+    assert.equal(out.error.type, "invalid_request_error")
+    assert.doesNotMatch(out.error.message, /QQ 群|提示词首行替换|首行请自己写/)
   } finally {
     s.restore()
   }
 })
 
-test("任何 403「非法请求」都给 content_filtered —— 不再按指纹判定", async () => {
-  // 指纹在持续扩大（英文 → 中文 → 还没见过的写法），按指纹判定永远漏。
-  // 403 + 非法请求这个组合目前只出现在内容过滤上（模型无权限是 400 无效模型id），
-  // 所以宁可多给一句「进群」，也不把人甩回宿主那句「API 密钥无效」。
+test("转换后仍遇到普通 403「非法请求」→ 同样只打一次，返回 400 准确说明", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("auto")
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
+    assert.equal(s.calls.length, 1)
+    assert.equal(res.status, 400)
     const out = await res.json()
-    assert.equal(out.error?.code, "content_filtered", "普通 system prompt + 403 非法请求也要指路")
-    assert.match(out.error.message, /QQ 群 451129479/)
-    assert.match(out.error.message, /不是密钥或登录问题/)
+    assert.equal(out.error?.code, "upstream_request_rejected")
+    assert.match(out.error.message, /账号登录和额度均正常/)
+    assert.match(out.error.message, /无需重新登录或修改提示词/)
+    assert.doesNotMatch(out.error.message, /QQ|群|451129479|首行|首句|身份|指纹/)
   } finally {
     s.restore()
   }
@@ -541,8 +544,8 @@ test("无关的首句（Zed / helpful assistant）不许被 ZCode 那条规则�
 //   （宿主再翻成「API 密钥无效」）—— 这就是本条用例要锁住的回归。
 // ─────────────────────────────────────────────────────────────
 
-test("中文身份句：实测原样就 200 ⇒ 白名单里没有它，一个字节都不改", async () => {
-  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+test("中文 system 内容转 user 角色原样发出；若上游仍回 403 非法请求则只打一次返回 400", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: "非法请求" }))
   try {
     const req = requestFor("auto")
     const body = JSON.parse(req.init.body)
@@ -550,19 +553,21 @@ test("中文身份句：实测原样就 200 ⇒ 白名单里没有它，一个�
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
+    assert.equal(sent.messages[0].role, "user")
     assert.equal(
       sent.messages[0].content,
       "你是一个由 DeepSeek Harness 驱动的 AI 智能体。",
-      "2026-11-17 复测：中文原句直接 200，不改写（改了反而让前缀无谓变化、缓存失效）",
+      "中文原句内容不改写，只转换角色",
     )
-    assert.equal(res.status, 503, "403 会让 DSH 停任务，内容过滤要按可重试故障返回")
-    assert.equal((await res.json()).error.code, "content_filtered", "中文写法不许退化成原始 403")
+    assert.equal(s.calls.length, 1)
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error.code, "upstream_request_rejected")
   } finally {
     s.restore()
   }
 })
 
-test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节都不改", async () => {
+test("身份句在第 2 行 / user / assistant 角色 → 文本内容不动（system 角色统一转 user）", async () => {
   const cases = [
     [{ role: "system", content: "你是一个助手。\n你是一个由 DeepSeek Harness 驱动的 AI 智能体。" }, { role: "user", content: "ping" }],
     [{ role: "user", content: "你是一个由 DeepSeek Harness 驱动的 AI 智能体。" }],
@@ -578,7 +583,9 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
       req.init.body = JSON.stringify(body)
       await (await loaderOf()).fetch(req.url, req.init)
       const sent = JSON.parse(s.calls[0].init.body)
-      assert.deepEqual(sent.messages, messages, "上游本来就放行的位置，不许改（改了是多余改动）")
+      const expected = messages.map((m) => (m.role === "system" ? { ...m, role: "user" } : m))
+      assert.deepEqual(sent.messages, expected)
+      assert.ok(sent.messages.every((m) => m.role !== "system"), "出网请求不能再含 system 角色")
     } finally {
       s.restore()
     }
@@ -586,17 +593,11 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
 })
 
 // ─────────────────────────────────────────────────────────────
-// 首行兜底（插件选项 firstLine）
-//
-// 白名单只覆盖「已知客户端的默认首句」；用户改过的首句、新客户端、没见过的写法都救不了，
-// 而这些请求同样会被 403 拦死。兜底句不含任何 agent 产品名（实测 200），默认**只在被拦后**用：
-//   mode=off     只走白名单
-//   mode=blocked 403 非法请求 → 换兜底首行重试一次（默认）
-//   mode=always  每个请求都把首行换成 text
+// system → user 角色转换与不可重试拒绝分类（2026-12-28）
 // ─────────────────────────────────────────────────────────────
 
-test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才报 content_filtered", async () => {
-  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+test("默认只转换 system 角色为 user，不改首行内容、不重发", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: "非法请求" }))
   try {
     const req = requestFor("auto")
     const body = JSON.parse(req.init.body)
@@ -606,46 +607,33 @@ test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 3, "被拦之后换兜底首行，再把这一版重打一次（偶发 403）")
-    const retried = JSON.parse(s.calls[1].init.body)
-    assert.equal(
-      retried.messages[0].content,
-      "You are Marvis, Tencent's AI assistant.\nExtra line stays.",
-      "兜底句不含任何 agent 产品名；第二行原样保留",
-    )
-    assert.equal(res.status, 503, "重试仍被拦时按可重试故障返回，DSH 不会停任务")
-    assert.equal((await res.json()).error.code, "content_filtered", "两次都被拦时才给诊断")
+    assert.equal(s.calls.length, 1, "转换后仍被上游拒绝时不在插件内重发")
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.equal(sent.messages[0].role, "user")
+    assert.equal(sent.messages[0].content, "You are Claude Code, Anthropic's official CLI for Claude.\nExtra line stays.")
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error.code, "upstream_request_rejected")
   } finally {
     s.restore()
   }
 })
 
-test("默认 blocked：重试成功时直接把 200 交给宿主（用户看不到 403）", async () => {
-  let n = 0
-  const s = stubFetch(() => {
-    n += 1
-    return n === 1
-      ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
-      : upstreamOk()
-  })
+test("上游非参数类故障（如 RPC 500）原样透出，不做首行重发", async () => {
+  const s = stubFetch(() => new Response('{"code":5104002,"msg":"rpc error"}', { status: 500 }))
   try {
     const req = requestFor("auto")
     const body = JSON.parse(req.init.body)
     body.messages = [{ role: "system", content: "You are Claude, my buddy." }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 200)
-    assert.equal(s.calls.length, 2)
-    const retried = JSON.parse(s.calls[1].init.body)
-    assert.equal(retried.messages[0].content, "You are Marvis, Tencent's AI assistant.", "自定义首句救不了时，换兜底句")
+    assert.equal(res.status, 500)
+    assert.equal(s.calls.length, 1)
   } finally {
     s.restore()
   }
 })
 
-test("200 时任何身份句都不改写（插件不再猜等价句）", async () => {
-  // 2026-11-17 起：白名单自动改写整套删掉 —— 上游把「能过的改写句」也陆续拉黑，
-  // 猜下去只是军备竞赛。首行由用户自己写（选项「提示词首行替换」）。
+test("200 时 system 只转换角色为 user，身份句文本一个字节都不改", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
     const req = requestFor("auto")
@@ -654,202 +642,119 @@ test("200 时任何身份句都不改写（插件不再猜等价句）", async (
     body.messages = [{ role: "system", content: sys }, ...body.messages]
     req.init.body = JSON.stringify(body)
     await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, sys, "一个字节都不改")
+    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].role, "user")
+    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, sys, "内容一个字节都不改")
   } finally {
     s.restore()
   }
 })
 
-test("403 时首行已经是用户那句 → 不重试（只打一次）", async () => {
-  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+test("首行本身是兜底句且上游仍 403 非法请求 → 只打一次返回 400", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: "非法请求" }))
   try {
     const req = requestFor("auto")
     const body = JSON.parse(req.init.body)
     body.messages = [{ role: "system", content: "You are Marvis, Tencent's AI assistant." }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 503, "重试仍被拦时按可重试故障返回，DSH 不会停任务")
-    assert.equal(s.calls.length, 2, "首行已经是兜底句，不再改写，但偶发 403 要原样再打一次")
+    assert.equal(res.status, 400)
+    assert.equal(s.calls.length, 1)
   } finally {
     s.restore()
   }
 })
 
-test("两个开关都关 → 403 不重试、不改写（一个字节都不改）", async () => {
-  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+test("历史开关 first_line_fallback 残留不影响 4100406：只打一次返回 400，文案干净无群号无首行甩锅", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: '非法请求' }))
   try {
     const req = requestFor("auto")
     const res = await (await loaderOf({}, { first_line_fallback: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 1)
-    assert.equal(res.status, 503, "开关关掉也不回 403，否则 DSH 停任务")
+    assert.equal(res.status, 400)
+    const out = await res.json()
+    assert.equal(out.error.code, "upstream_request_rejected")
+    assert.equal(out.error.type, "invalid_request_error")
+    assert.match(out.error.message, /无需重新登录或修改提示词/)
+    assert.doesNotMatch(out.error.message, /QQ|群|451129479|首行|首句|身份|指纹/)
   } finally {
     s.restore()
   }
 })
 
-test("first_line_always 开着：每个请求的首行都被换成配置的那句", async () => {
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    body.messages = [
-      { role: "system", content: "You are Claude Code, Anthropic's official CLI for Claude.\nSecond line stays." },
-      ...body.messages,
-    ]
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ firstLine: { text: custom } }, { first_line_always: true })).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 1, "always 模式直接改，不需要先撞一次 403")
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.messages[0].content, `${custom}\nSecond line stays.`)
-  } finally {
-    s.restore()
-  }
-})
-
-test("first_line_always 也覆盖 Anthropic 的顶层 system（字符串）", async () => {
-  // issue #62：/v1/messages 的 system 不在 messages[] 里，只看 messages 就等于空操作
+test("历史首行选项/开关一律忽略：messages 的 system 原样保留正文，只把角色转成 user", async () => {
   const NL = String.fromCharCode(10)
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    body.system = "You are Claude Code, Anthropic's official CLI for Claude." + NL + "Second line stays."
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.system, custom + NL + "Second line stays.", "顶层 system 的首行要换掉，第二行原样")
-  } finally {
-    s.restore()
-  }
-})
-
-test("顶层 system 是数据块时，只换第一个 text 块，其余块原样", async () => {
-  const NL = String.fromCharCode(10)
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    body.system = [
-      { type: "text", text: "You are Claude Code." + NL + "Second line stays.", cache_control: { type: "ephemeral" } },
-      { type: "text", text: "A second block stays put." },
-    ]
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.system[0].text, custom + NL + "Second line stays.")
-    assert.deepEqual(sent.system[0].cache_control, { type: "ephemeral" }, "块上的其它字段不许丢")
-    assert.equal(sent.system[1].text, "A second block stays put.")
-  } finally {
-    s.restore()
-  }
-})
-
-test("first_line_always 也覆盖 /v1/responses 的顶层 instructions", async () => {
-  const NL = String.fromCharCode(10)
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    delete body.messages
-    body.instructions = "You are Codex, based on GPT-5." + NL + "Second line stays."
-    body.input = "ping"
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.instructions, custom + NL + "Second line stays.")
-  } finally {
-    s.restore()
-  }
-})
-
-test("403 兜底也认顶层 system：换掉首行重试一次", async () => {
-  let n = 0
-  const s = stubFetch(() => {
-    n += 1
-    return n === 1
-      ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
-      : upstreamOk()
-  })
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    body.system = "You are Claude Code.\nSecond line stays."
-    req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 200, "第二次成功就把 200 交给宿主")
-    assert.equal(s.calls.length, 2)
-    assert.equal(JSON.parse(s.calls[1].init.body).system, "You are Marvis, Tencent's AI assistant.\nSecond line stays.")
-  } finally {
-    s.restore()
-  }
-})
-
-test("选项的键名是中文「提示词首行替换」时照读（设置页那个框里给人看的就是它）", async () => {
-  const NL = String.fromCharCode(10)
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    const sys = "You are Claude Code, Anthropic's official CLI for Claude." + NL + "Second line stays."
-    body.messages = [{ role: "system", content: sys }, ...body.messages]
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.messages[0].content, custom + NL + "Second line stays.")
-  } finally {
-    s.restore()
-  }
-})
-
-test("选项是新形状 { text } 时照读（设置页那个 JSON 框只留一个键）", async () => {
-  const NL = String.fromCharCode(10)
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("auto")
-    const body = JSON.parse(req.init.body)
-    const sys = "You are Claude Code, Anthropic's official CLI for Claude." + NL + "Second line stays."
-    body.messages = [{ role: "system", content: sys }, ...body.messages]
-    req.init.body = JSON.stringify(body)
-    const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ text: custom }, { first_line_always: true })).fetch(req.url, req.init)
-    const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.messages[0].content, custom + NL + "Second line stays.")
-  } finally {
-    s.restore()
-  }
-})
-
-test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求失败", async () => {
-  const cases = [
-    {},
-    { firstLine: {} },
-    { firstLine: { text: "   " } },
-    { firstLine: { text: 42 } },
-    { firstLine: "oops" },
+  const sys = 'You are Claude Code, Anthropic\'s official CLI for Claude.' + NL + 'Second line stays.'
+  const custom = 'You are an assistant that answers in Chinese.'
+  const legacyCombos = [
+    [{ firstLine: { text: custom } }, { first_line_always: true }],
+    [{ "提示词首行替换": custom }, { first_line_always: true }],
+    [{ text: custom }, { first_line_always: true }],
+    [{}, { first_line_fallback: true, first_line_always: true }],
   ]
-  for (const options of cases) {
-    let n = 0
-    const s = stubFetch(() => {
-      n += 1
-      return n === 1
-        ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
-        : upstreamOk()
-    })
+  for (const [opts, switches] of legacyCombos) {
+    const s = stubFetch(() => upstreamOk())
     try {
       const req = requestFor("auto")
       const body = JSON.parse(req.init.body)
-      body.messages = [{ role: "system", content: "You are Claude, my buddy." }, ...body.messages]
+      body.messages = [{ role: 'system', content: sys }, ...body.messages]
       req.init.body = JSON.stringify(body)
-      const res = await (await loaderOf(options)).fetch(req.url, req.init)
-      assert.equal(res.status, 200, `配置写错也要能跑：${JSON.stringify(options)}`)
-      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].content, "You are Marvis, Tencent's AI assistant.")
+      const res = await (await loaderOf(opts, switches)).fetch(req.url, req.init)
+      assert.equal(res.status, 200)
+      assert.equal(s.calls.length, 1)
+      const sent = JSON.parse(s.calls[0].init.body)
+      assert.equal(sent.messages[0].role, "user")
+      assert.equal(sent.messages[0].content, sys, "首行一个字都不改，与旧选项配置无关")
     } finally {
       s.restore()
     }
   }
+})
+
+test("历史首行选项不改 Anthropic 顶层 system 与 /responses instructions 文本", async () => {
+  const NL = String.fromCharCode(10)
+  const custom = "You are an assistant that answers in Chinese."
+  // Anthropic /messages
+  {
+    const s = stubFetch(() => upstreamOk())
+    try {
+      const req = requestFor("auto")
+      const body = JSON.parse(req.init.body)
+      body.system = 'You are Claude Code.' + NL + 'Second line stays.'
+      req.init.body = JSON.stringify(body)
+      await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+      const sent = JSON.parse(s.calls[0].init.body)
+      assert.equal(sent.system, body.system)
+    } finally {
+      s.restore()
+    }
+  }
+  // Responses /responses
+  {
+    const s = stubFetch(() => upstreamOk())
+    try {
+      const req = requestFor("auto")
+      const body = JSON.parse(req.init.body)
+      delete body.messages
+      body.instructions = 'You are Codex, based on GPT-5.' + NL + 'Second line stays.'
+      body.input = [{ role: 'system', content: 'Rules stay.' }, { role: 'user', content: 'ping' }]
+      req.init.body = JSON.stringify(body)
+      await (await loaderOf({ text: custom }, { first_line_always: true })).fetch(req.url, req.init)
+      const sent = JSON.parse(s.calls[0].init.body)
+      assert.equal(sent.instructions, body.instructions)
+      assert.deepEqual(sent.input.map((m) => m.role), ["user", "user"])
+      assert.equal(sent.input[0].content, "Rules stay.")
+    } finally {
+      s.restore()
+    }
+  }
+})
+
+test("loader 源码与 package.json 中不再残留 QQ 群号或首行兜底文案", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { fileURLToPath } = await import("node:url")
+  const loaderSrc = readFileSync(new URL('../src/hooks/loader.mjs', import.meta.url), 'utf8')
+  assert.ok(!loaderSrc.includes('451129479'), 'loader.mjs 不得出现 QQ 群号')
+  assert.ok(!/QQ\s*群/.test(loaderSrc), 'loader.mjs 不得引导用户去 QQ 群')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.deepEqual(pkg.magpie?.options ?? {}, {})
 })

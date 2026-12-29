@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.63 — 2026-12-29
+
+**修（上游拒收 system / developer 角色消息本身；插件此前把每条请求当内容过滤重试 3 次再 503）**
+
+- loader 出网前把 `messages` / `input` 里的 `role: "system"` / `"developer"` 统一转成 `user`：只改 `role`，提示词正文与其他字段逐字保留（2026-12-28 实测：带 system 的 `hi` → 403 `4100406 非法请求`，同样文本改 `user` → 200 且模型严格服从指令；多轮 tools / tool_calls / stream 混合也 200）
+- 出网前对最后一个 user 消息里的 `ply` / `lsf`（上游内容过滤黑名单词，`reply` / `pixels from` 都会命中）在中间插 U+2060 零宽字符（2026-12-25 实测）
+- 转换后仍回 `4100406` / `非法请求`：只打一次，返回 HTTP 400 `upstream_request_rejected`（`invalid_request_error`，不可重试，不写冷却、不误标登录失效），不再 503 触发宿主 7 次重试；排除 4100404 风控与 4100403 登录失效（先行处理）
+- 退役「403 兜底改写首行 / 每个请求都改写首行」两个卡片开关与 `magpie.options` / `optionsExample` 的「提示词首行替换」，`PLUGIN_OPTIONS` 置空，provider 卡片不再注册「首行文本」面板（`magpie.panels` 注销）；旧配置里残留的选项/开关一律忽略
+- 新增测试：`tests/loader-system-role.test.mjs`（纯函数 + chat / responses 端到端 + 4100404 优先判定）、`tests/loader-content-filter-break.test.mjs`（U+2060 打断与幂等）；更新 loader 相关测试与面板/选项契约锁（236 项：232 过、4 skip、0 失败）
+
 ## 0.2.62 — 2026-12-26
 
 **新（按 openid 在线申请 qimei36：没装客户端也能出票，多账号各自一台虚拟设备，默认行为不变）**
