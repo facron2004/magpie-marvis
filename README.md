@@ -98,6 +98,20 @@ magpie plugin add github:facron2004/magpie-marvis
 `qimei36` 只是设备标识，不随账号变；同一台机器的所有账号可以共用。
 算法来自 MiraiHub（MIT），署名与许可全文见 [THIRD-PARTY.md](./THIRD-PARTY.md)。
 
+### 在线申请 qimei36（多账号各自独立，可选）
+
+没有 Marvis 客户端、或者想让每个账号用一台独立虚拟设备时，设 `MARVIS_QIMEI36_MODE=openid`：
+插件会按 `originOpenID` 派生固定 MAC（`sha256("marvis-local-mac:" + openid)[0:6]`），
+向 `snowflake.qq.com/ola/v2` 在线申请 qimei36，按 openid 落盘缓存
+（`%TEMP%/magpie-marvis-qimei36.json`，可用 `MARVIS_QIMEI36_FILE` 覆盖）。
+同一台机器上的多个账号各自一台虚拟设备，重启不换指纹。
+
+- 首次申请约 300–600ms，之后命中缓存 1ms
+- 2026-12-20 实测：纯 JS 在线 qimei36 + 纯 JS uskey 连续 28 轮全部 200（无 403/4100404）
+- 默认（不设该变量）仍是上面的固定 qimei36；在线申请只作为本地取不到时的最后兜底
+- 需要能访问 `snowflake.qq.com`；失败时自动回退到原有取值顺序
+- 协议实现来自 [@zhuweiyou/magpie-marvis-fallback](https://www.npmjs.com/package/@zhuweiyou/magpie-marvis-fallback)（MIT），署名见 THIRD-PARTY.md
+
 旧的 `beacon_napi.node` / `beacon_wrapper.dll` 现签路径仍在，`MARVIS_USKEY_LOCAL=0` 可回退；
 但 2026-12-18 实测那条路已经出不了能过风控的票。`native/` 里的 DLL 不随本仓库分发。
 
