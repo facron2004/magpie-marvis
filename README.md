@@ -109,7 +109,8 @@ magpie plugin add github:facron2004/magpie-marvis
 - 首次申请约 300–600ms，之后命中缓存 1ms
 - 2026-12-20 实测：纯 JS 在线 qimei36 + 纯 JS uskey 连续 28 轮全部 200（无 403/4100404）
 - 默认（不设该变量）仍是上面的固定 qimei36；在线申请只作为本地取不到时的最后兜底
-- 需要能访问 `snowflake.qq.com`；失败时自动回退到原有取值顺序
+- 需要能访问 `snowflake.qq.com`；失败时自动回退到原有取值顺序（失败后 5 分钟内不重试，避免每条请求都等满超时）
+- 不想让插件访问 `snowflake.qq.com` 就设 `MARVIS_QIMEI36_ONLINE=0`：完全不联网，只用本地取值 + 已有缓存
 - 协议实现来自 [@zhuweiyou/magpie-marvis-fallback](https://www.npmjs.com/package/@zhuweiyou/magpie-marvis-fallback)（MIT），署名见 THIRD-PARTY.md
 
 旧的 `beacon_napi.node` / `beacon_wrapper.dll` 现签路径仍在，`MARVIS_USKEY_LOCAL=0` 可回退；

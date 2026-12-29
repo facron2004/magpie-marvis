@@ -1,3 +1,6 @@
+// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
+// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
+process.env.MARVIS_QIMEI36_ONLINE = "0"
 // tests/manual-paste-login.test.mjs —— 「粘贴回调地址」登录路的形状锁
 //
 // 场景：magpie 跑在无显示的 NAS 容器里。插件的两条原路都不通 ——

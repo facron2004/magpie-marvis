@@ -102,6 +102,10 @@ export async function ensureQimei36Online(openid) {
   const hit = qimei36OnlineSync(id)
   if (hit) return hit
   if (!qimeiConfig()) return ""
+  // MARVIS_QIMEI36_ONLINE=0：完全不联网（单元测试里关掉，否则没有本地指纹的机器
+  // 每次跑 loader 测试都会真的请求 snowflake 并多算一次 fetch；不想让插件访问
+  // snowflake.qq.com 的用户也可以直接关）
+  if (process.env.MARVIS_QIMEI36_ONLINE === "0") return ""
   // uskeyOf 在每条上游请求的热路径上：失败后 5 分钟内不再联网，否则每次请求都要
   // 等满 8s 超时（snowflake.qq.com 在境外 / 受限网络常不可达）。
   const last = failedAt.get(id)

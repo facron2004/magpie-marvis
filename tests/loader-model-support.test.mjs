@@ -1,3 +1,6 @@
+// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
+// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
+process.env.MARVIS_QIMEI36_ONLINE = "0"
 // 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
 process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // tests/loader-model-support.test.mjs —— 模型不可用名单闸（只拦明确不可用的模型）

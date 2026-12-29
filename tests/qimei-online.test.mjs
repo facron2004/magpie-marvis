@@ -2,6 +2,8 @@
 //
 // 全部离线：只测 MAC 派生 / 缓存 / qimei36() 取值 / uskeyOf 用上在线 qimei36，
 // 不向 snowflake.qq.com 发网络请求（申请失败/成功都由真实环境验证过）。
+// 其它测试文件默认把联网关掉；这个文件测的就是这条通道，开回来（fetch 仍然 stub）。
+process.env.MARVIS_QIMEI36_ONLINE = "1"
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -98,6 +100,28 @@ test("ensureQimei36Online：申请失败后 5 分钟内不重试，并发只申�
     assert.equal(await ensureQimei36Online(OPENID), "")
     assert.equal(calls, 1, "失败后 5 分钟内不再联网（避免每次请求等满 8s 超时）")
   } finally {
+    globalThis.fetch = realFetch
+    if (savedFile === undefined) delete process.env.MARVIS_QIMEI36_FILE
+    else process.env.MARVIS_QIMEI36_FILE = savedFile
+  }
+})
+
+test("MARVIS_QIMEI36_ONLINE=0：一个网络请求都不发（CI / 无客户端机器上跑 loader 测试的前提）", async () => {
+  const savedFile = process.env.MARVIS_QIMEI36_FILE
+  withCacheFile({})
+  let calls = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("offline")
+  }
+  try {
+    const { ensureQimei36Online } = await import("../src/marvis/qimei-online.mjs")
+    process.env.MARVIS_QIMEI36_ONLINE = "0"
+    assert.equal(await ensureQimei36Online(OPENID), "")
+    assert.equal(calls, 0, "关掉联网后不应发出任何请求")
+  } finally {
+    process.env.MARVIS_QIMEI36_ONLINE = "1"
     globalThis.fetch = realFetch
     if (savedFile === undefined) delete process.env.MARVIS_QIMEI36_FILE
     else process.env.MARVIS_QIMEI36_FILE = savedFile
