@@ -323,31 +323,18 @@ export const MODEL_ALIASES = Object.freeze(
  * 键名是我们自己定的（magpie 只要求值是一个对象），随时能改；改成中文以后
  * 不用猜 `text` 是什么意思。老版本存过的 `text` / `firstLine.text` 仍然读。
  */
-export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
-
-export const PLUGIN_OPTIONS = Object.freeze([
-  Object.freeze({
-    key: "first_line_fallback",
-    label: "Rewrite the first line when the upstream refuses it (403)",
-    labels: {
-      zh: "被上游拒绝时改写首行（403 时兜底重发）",
-      "zh-TW": "被上游拒絕時改寫首行（403 時兜底重發）",
-    },
-    default: true,
-    placement: "top",
-  }),
-  Object.freeze({
-    key: "first_line_always",
-    label: "Rewrite the first line of every request",
-    labels: { zh: "每个请求都改写首行（文本在「选项」里）" },
-    default: false,
-    placement: "top",
-    confirm: "Every request will have its system prompt's first line replaced, including the ones that would work as they are.",
-    confirms: {
-      zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
-    },
-  }),
-])
+/**
+ * provider 卡片里的开关（magpie 的 `auth.options`）。
+ *
+ * 目前为空：旧的「403 兜底改写首行 / 每个请求都改写首行」两个开关已退役。
+ * 原因：上游拒的是 `role: "system" / "developer"` 消息本身，不是首句身份词；
+ * loader 出网前已自动把 system / developer 消息转为 user 角色（提示词正文原样保留），
+ * 既不需要手动改首行，也不再用「内容过滤 / 换首行重试」开关误导用户。
+ *
+ * 若未来重新添加开关，magpie 的约束是：`key` 匹配 `[a-z0-9_-]{1,40}` 且唯一、
+ * `label` ≤60 字符、不写 `description`（多一行会压到下面的模型列表）、最多 16 条。
+ */
+export const PLUGIN_OPTIONS = Object.freeze([])
 
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
