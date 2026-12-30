@@ -72,7 +72,7 @@ function stubFetch(handler) {
   }
 }
 
-function chatRequest(model = "deepseek-v4-1-flash-261017", stream = false) {
+function chatRequest(model = "main-auto", stream = false) {
   return {
     method: "POST",
     headers: { "content-type": "application/json" },

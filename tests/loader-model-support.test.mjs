@@ -183,44 +183,40 @@ test("显示名 auto → 归一成 main-auto 后正常出网", async () => {
   }
 })
 
-test("旧显示名 deepseek-v4-1-flash-261017 仍归一成 main-auto（旧路由不被打断）", async () => {
+test("旧显示名 deepseek-v4-1-flash-261017 已停用：本地 404，不再归一成 main-auto（0.2.65）", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
     const req = requestFor("deepseek-v4-1-flash-261017", true)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 200)
-    assert.equal(s.calls.length, 1, "旧显示名必须仍然出网")
-    assert.equal(JSON.parse(s.calls[0].init.body).model, "main-auto")
+    await assertLocalModelUnavailable(res, s.calls)
   } finally {
     s.restore()
   }
 })
 
-test("旧防降级显示名 deepseek-v4-1-flash-261017-antidowngrade → deepseek-v4.1-flash-external", async () => {
+test("旧防降级显示名 deepseek-v4-1-flash-261017-antidowngrade 已停用：本地 404（0.2.65）", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
     const req = requestFor("deepseek-v4-1-flash-261017-antidowngrade", true)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 200)
-    assert.equal(s.calls.length, 1)
-    assert.equal(JSON.parse(s.calls[0].init.body).model, "deepseek-v4.1-flash-external")
+    await assertLocalModelUnavailable(res, s.calls)
   } finally {
     s.restore()
   }
 })
 
-test("已下架的 deepseek-v4.1-flash-external 槽位仍放行出网（下架 ≠ 本地拦截）", async () => {
-  // 0.2.64 把老模型 external 移出目录，但槽位上游仍 200（2026-12-30 探针复测）：
-  // 不在 UNAVAILABLE_MODEL_IDS 里，绝不能本地 404 —— 那才是打断已有路由。
-  const s = stubFetch(() => upstreamOk())
-  try {
-    const req = requestFor("deepseek-v4.1-flash-external", false)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 200)
-    assert.equal(s.calls.length, 1, "下架槽位必须照常出网")
-    assert.equal(JSON.parse(s.calls[0].init.body).model, "deepseek-v4.1-flash-external")
-  } finally {
-    s.restore()
+test("0.2.65：261017 旧名字本地 404、fetch 0 次（用户要求停用，不再归一续命）", async () => {
+  // 之前 deepseek-v4-1-flash-261017 归一到 main-auto、-antidowngrade 归一到 external，默默续命；
+  // 用户要求删掉这些旧条目 —— 现在进 UNAVAILABLE_MODEL_IDS，本地拦截并提示重选。
+  for (const model of ["deepseek-v4-1-flash-261017", "deepseek-v4-1-flash-261017-antidowngrade", "deepseek-v4-1-flash-261017 (防降级)"]) {
+    const s = stubFetch(() => upstreamOk())
+    try {
+      const req = requestFor(model, false)
+      const res = await (await loaderOf()).fetch(req.url, req.init)
+      await assertLocalModelUnavailable(res, s.calls)
+    } finally {
+      s.restore()
+    }
   }
 })
 
@@ -253,8 +249,8 @@ test("内部槽位 main-auto 本身仍被接受（兼容），但显示名不是
   }
 })
 
-test("TABLE 里 6 条槽位 / 显示名 / 旧下标全部放行（当前正常的 6 个模型不许被闸掉）", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 6)
+test("TABLE 里 7 条槽位 / 显示名 / 旧下标全部放行（当前正常的 7 个模型不许被闸掉）", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 7)
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
 
   const cases = []

@@ -225,6 +225,15 @@ const DEFAULT_OUTPUT = 32_000
  *               （`marvis-routed-model: qwen-finetune-Dpo-router-1112`）—— 别指望 auto 给 DeepSeek，
  *               要固定模型就选下面的显式槽位。
  *               **没有任何一次落到 hy4 / hy4-flash** —— 客户端「Hy4、Deepseek V4.1 flash」是 11-22 的旧披露文案。
+ *   deepseek-v4.1-flash-external → **实际模型是 DeepSeek V4.1 Flash 261017 版**（用户按指纹实测），
+ *     所以卡片显示名写 `DeepSeek V4.1 Flash 1017`，发给上游的 `model` 仍是槽位名 external
+ *     （直连响应体和 `marvis-actual-model` 头只回槽位名，自己分不出小版本）。
+ *     能识图 + 调工具 + 三挡 reasoning_effort。
+ *     ⚠ 0.2.64 曾把这条误当「261017 老模型」下架、0.2.65 已恢复 —— 这条就是 1017，不许再删；
+ *     要停用的是 261017 **旧名字条目**（见 UNAVAILABLE_MODEL_IDS）。
+ *   deepseek-v4.1-flash-official **已删**：2026-12-30 实测连打 3 次，响应体与 `marvis-actual-model`
+ *     都是 `deepseek-v4.1-flash-external` —— 上游把这条并进 external 了，留着就是同一个模型两个入口。
+ *     旧名字仍能归一（见 LEGACY_DISPLAY_ALIASES）。
  *   deepseek-v4-flash-volcengine（原 `hy3-preview-agent` 槽位）→ 同名模型（12-17 还是 deepseek-v4-flash-ga-260731）；
  *     能识图 + 调工具，low/high/max 三挡 reasoning_effort 都 200；0.2.64 显示名去 volcengine 后缀
  *   hy4 → hy4（约 9–13s）；hy4-flash → hy4-flash（约 1–3s）；两者都能识图 + 调工具 + low/high/max 三挡都 200
@@ -237,9 +246,7 @@ const DEFAULT_OUTPUT = 32_000
  *   hy4-pro · hy4-turbo · hy4-flash-preview · hy4-flash-261017（400）
  *
  * 已下线、不再展示（旧路由仍可用，见 LEGACY_DISPLAY_ALIASES）：
- *   deepseek-v4.1-flash-external（DeepSeek V4.1 Flash 261017 版，老模型）→ 0.2.64 下架；槽位上游仍 200
- *     （2026-12-30 探针复测），旧名 / 旧数字下标 1、2 继续归一到它；official 实测已被上游并进这条
- *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（同一个模型，不重复列）
+ *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（与上面的显式槽位同一个模型，不重复列）
  *   hy3-preview-agent → deepseek-v4-flash-volcengine；hy3-preview-agent-real → hy4-flash
  *   app-auto / file-auto / computer-auto / browser-auto → deepseek-v4.1-flash-external（official 已并进 external）
  *   hunyuan-2.0-instruct-20251111 → 200，但响应头 actual 是 hy4-flash、无 reasoning（hy4-flash 的旧入口，不重复列）
@@ -250,6 +257,11 @@ const TABLE = [
   //   已远超 config_defaults.yaml 声明的 128k —— 所以按 1M 声明（用户要求，出问题再调）。
   // 它不是固定模型：实测落点会变（见上），所以显示名只叫 `auto`，不冒充任何模型名。
   ["main-auto", "auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+
+  // ── DeepSeek V4.1 Flash（显示名 = 实际模型 1017 版；上游只认槽位名）──
+  // ⚠ 键（显示名）与 `model` 字段分开：卡片/路由上看到 `DeepSeek V4.1 Flash 1017`，
+  //   出网时发的仍是槽位名 `deepseek-v4.1-flash-external`（`api.id` / `apiId`）。
+  ["deepseek-v4.1-flash-external", "DeepSeek V4.1 Flash 1017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
 
   // ── DeepSeek V4 Flash（0.2.64 起显示名去掉 volcengine 后缀）──
   // ⚠ 键（显示名）与 `model` 字段分开：卡片/路由上看到 `DeepSeek V4 Flash`，
@@ -299,10 +311,9 @@ function runtimeCost(price) {
  * 把纯数字 ID 映射回某个槽位，旧路由继续可用。
  *
  * ⚠ **这张表是 0.2.63 的 TABLE 顺序，不许跟着现在的 TABLE 重算**：0.2.64 删掉
- *   `deepseek-v4.1-flash-official` 与 `deepseek-v4.1-flash-external` 后表内下标整体前移，
- *   若还按 TABLE 派生，旧路由 `marvis/2`（当时是 official）会静默变成
- *   `deepseek-v4-flash-volcengine` —— 换了模型还不报错。下标 1、2 仍指向 external
- *   （official 实测就是它；external 槽位上游仍 200，只是不再展示），旧数字路由语义不变。
+ *   `deepseek-v4.1-flash-official` 后表内下标整体前移，若还按 TABLE 派生，旧路由
+ *   `marvis/2`（当时是 official）会静默变成 `deepseek-v4-flash-volcengine` —— 换了模型
+ *   还不报错。下标 2 现在落到 external：official 实测就是它，语义不变。
  */
 const LEGACY_TABLE_ORDER = [
   "main-auto",
@@ -363,9 +374,11 @@ export const PLUGIN_OPTIONS = Object.freeze([])
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
  *
- * 显示名通常就是实测的实际模型名，所以默认 = 显示名。三个例外：
+ * 显示名通常就是实测的实际模型名，所以默认 = 显示名。四个例外：
  *   · `main-auto` → `null`：服务端按难度自动路由，没有固定落点
  *     （实测 L1 `deepseek-v4.1-flash-external`、L2 `server:290773`），没法断言「应该是什么」
+ *   · `deepseek-v4.1-flash-external` → 槽位名本身：显示名是 `DeepSeek V4.1 Flash 1017`，
+ *     但上游响应体 / `marvis-actual-model` 只回槽位名，拿显示名比会永远是假报警
  *   · `deepseek-v4-flash-volcengine` → 槽位名本身：显示名是 `DeepSeek V4 Flash`（0.2.64
  *     去掉 volcengine 后缀），但上游响应体 / `marvis-actual-model` 回槽位名，拿显示名比会假报警
  *   · `venus-vision-llm` → 上游实际 id `server:279790`（自报 Qwen3；显示名取了 `qwen3-vision`）
@@ -375,6 +388,7 @@ export const PLUGIN_OPTIONS = Object.freeze([])
  */
 const SERVED_BY_SLOT = Object.freeze({
   "main-auto": null,
+  "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
   "deepseek-v4-flash-volcengine": "deepseek-v4-flash-volcengine",
   "venus-vision-llm": "server:279790",
 })
@@ -396,23 +410,19 @@ export const DISPLAY_BY_SLOT = Object.freeze(
  *
  * 0.2.60 按 2026-12-18 实测把显示名重写成了**实际服务的模型名**，
  * 同时删掉了 3 个 400 的槽位（claude / gpt）并新增了可用槽位 —— 槽位本身换了一批名字。
- * 用户的路由组 / 旧配置里还写着旧名字（`marvis/deepseek-v4-1-flash-261017` 等），
- * 不归一就会被原样发给上游（`400 无效模型id`）或落进「默认表外保留」分支 ——
- * 等于升级即打断在用的路由。这里把旧名字都映射到**现在真正可用的槽位**。
+ * 用户的路由组 / 旧配置里还写着旧名字，不归一就会被原样发给上游（`400 无效模型id`）
+ * 或落进「默认表外保留」分支 —— 等于升级即打断在用的路由。这里把旧名字都映射到
+ * **现在真正可用的槽位**。
  *
- * 0.2.64 下架的 `deepseek-v4.1-flash-external` 不在表里：它的「旧显示名」就是槽位名本身，
- * `canonicalModelId` 原样返回槽位名（上游仍 200）—— 不需要别名也不打断路由。
+ * ⚠ 0.2.65 起 `deepseek-v4-1-flash-261017`（及 `-antidowngrade`、` (防降级)` 变体）
+ *   **不在别名表里**：用户要求停用这些 261017 旧名字条目 —— 它们进了
+ *   UNAVAILABLE_MODEL_IDS，列表里被清掉、请求在本地 404（见下），不再默默归一续命。
  */
 const LEGACY_DISPLAY_ALIASES = Object.freeze({
-  // 0.2.59 的 main-auto 显示名 → main-auto（现在显示 `auto`）
-  "deepseek-v4-1-flash-261017": "main-auto",
   // 0.2.59 的防降级条目（`deepseek-v4-pro-external` 槽位）→ 显式 external 槽位（同一个模型）
-  "deepseek-v4-1-flash-261017-antidowngrade": "deepseek-v4.1-flash-external",
-  "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4.1-flash-external",
   "deepseek-v4-pro-202606": "deepseek-v4.1-flash-external",
   "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
-  // 0.2.64 删掉的重复槽位 official（上游已并进 external）→ external 槽位
-  //   （该槽位 0.2.64 也下架了，但上游仍 200：归一到它，旧路由不断、不静默换模型）
+  // 0.2.64 删掉的重复槽位（上游已并进 external）→ 现在的实际槽位
   "deepseek-v4.1-flash-official": "deepseek-v4.1-flash-external",
   // 0.2.59 的 hy3-preview-agent 显示名 → 现在的实际模型
   "deepseek-v4-flash-ga-260731": "deepseek-v4-flash-volcengine",
@@ -447,6 +457,12 @@ export function canonicalModelId(model) {
  *   · 0.2.59 表里那 3 个（claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4，含 gpt-5.4-2026-03-05）
  *   · 探针里试过的其他已下线槽位
  * 加进来的作用：`mergeModels` 会把用户旧配置里这些条目删掉（否则它们会走「默认表外保留」分支留在列表里）。
+ *
+ * ⚠ 0.2.65 的三条是**用户要求停用**，不是上游 400（与上面那些不同）：
+ *   `deepseek-v4-1-flash-261017` / `…-antidowngrade` / `… (防降级)` 是 0.2.59 时代的旧显示名
+ *   （Codex 等客户端里还挂着），之前被归一到 main-auto / external 默默续命 —— 用户要求把这些
+ *   261017 旧名字条目删掉：列表里清掉、请求本地 404 提示重选，不再当可用模型。
+ *   注意 `deepseek-v4.1-flash-external`（= DeepSeek V4.1 Flash 1017）**不在**这里 —— 那条是现役的。
  */
 export const UNAVAILABLE_MODEL_IDS = Object.freeze(
   [
@@ -462,6 +478,10 @@ export const UNAVAILABLE_MODEL_IDS = Object.freeze(
     "hy4-turbo",
     "hy4-flash-preview",
     "hy4-flash-261017",
+    // 0.2.65：用户要求停用的 261017 旧显示名（详见上面的 ⚠）
+    "deepseek-v4-1-flash-261017",
+    "deepseek-v4-1-flash-261017-antidowngrade",
+    "deepseek-v4-1-flash-261017 (防降级)",
   ].map((id) => id.trim().toLowerCase()),
 )
 

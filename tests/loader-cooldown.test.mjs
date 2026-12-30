@@ -30,7 +30,7 @@ async function chat(access = "old-session", fields = {}, stream = false) {
   return loader.fetch("https://example.invalid/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({
-      model: "deepseek-v4-1-flash-261017", stream, messages: [{ role: "user", content: "ok" }],
+      model: "main-auto", stream, messages: [{ role: "user", content: "ok" }],
     }),
   })
 }
