@@ -16,8 +16,8 @@
 //   · 其余 defaults 外条目**原样保留**：键 / id / name 不改写成别的模型
 //   · 能归一到 defaults 的（旧数字下标 `0`…`7` / 槽位名 `main-auto` /
 //     真实显示名）仍归一成真实显示名，apiId 保留上游槽位名
-//   · `staticModels()` / `providerModels()` 对外仍只有 8 个真实显示模型（0.2.60 的新 8 条），
-//     内部槽位名 `main-auto` 不得出现在 key / id / name
+//   · `staticModels()` / `providerModels()` 对外仍只有 6 个真实显示模型（0.2.64：删掉重复的
+//     official、下架老模型 external），内部槽位名 `main-auto` 不得出现在 key / id / name
 //   · 用户改过的字段优先，插件只补缺
 
 import test from "node:test"
@@ -28,6 +28,8 @@ import {
   providerModels,
   UNAVAILABLE_MODEL_IDS,
   isUnavailableModel,
+  DISPLAY_BY_SLOT,
+  MODEL_ALIASES,
 } from "../src/context.mjs"
 import { mergeModels } from "../src/hooks/config.mjs"
 
@@ -37,12 +39,10 @@ const defaultKeys = Object.keys(defaults).sort()
 /** 旧真实槽位：上游仍 200，但不在对外展示目录（TABLE）里 */
 const LEGACY_REAL_SLOTS = ["app-auto", "file-auto", "computer-auto", "browser-auto"]
 
-/** 0.2.60 的 8 条默认模型（显示名 = 2026-12-18 实测实际模型名） */
+/** 0.2.64 的 6 条默认模型（official 并进 external、external 老模型下架后） */
 const MODEL_NAMES = [
   "auto",
-  "deepseek-v4.1-flash-external",
-  "deepseek-v4.1-flash-official",
-  "deepseek-v4-flash-volcengine",
+  "DeepSeek V4 Flash",
   "hy4",
   "hy4-flash",
   "HY-Vision-2.0-instruct",
@@ -158,9 +158,13 @@ test("denylist 与保留共存：混合输入下 kimi 走、app-auto 留", () =>
 // ── 4. 数字 0..7 仍归一真实显示名 ────────────────────────────────
 
 test("旧数字下标 0..7 归一成真实显示名，apiId 保留槽位名", () => {
-  const list = Object.values(defaults)
+  // ⚠ 按 `MODEL_ALIASES`（0.2.63 的 8 格顺序）建，不能拿 `Object.values(defaults)`：
+  //   删掉 official 后表内下标已前移，按下标套会对到错模型
   const user = Object.fromEntries(
-    list.map((m, i) => [String(i), { ...m, id: String(i), name: String(i) }]),
+    Object.entries(MODEL_ALIASES).map(([index, slot]) => [
+      index,
+      { ...defaults[DISPLAY_BY_SLOT[slot]], id: index, name: index },
+    ]),
   )
   const merged = mergeModels(defaults, user)
 
@@ -204,11 +208,11 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
   assert.equal(merged["auto"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
-test("staticModels() / providerModels() 仍只有 8 个真实显示模型且 main-auto 不可见", () => {
+test("staticModels() / providerModels() 仍只有 6 个真实显示模型且 main-auto 不可见", () => {
   const statics = staticModels()
   const providers = providerModels()
-  assert.equal(Object.keys(statics).length, 8, "对外静态目录仍是 8 条")
-  assert.equal(Object.keys(providers).length, 8, "provider 模型目录仍是 8 条")
+  assert.equal(Object.keys(statics).length, 6, "对外静态目录 6 条")
+  assert.equal(Object.keys(providers).length, 6, "provider 模型目录 6 条")
   assert.deepEqual(Object.keys(statics).sort(), defaultKeys)
   assert.deepEqual([...defaultKeys].sort(), [...MODEL_NAMES].sort())
 

@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.64 — 2026-12-30
+
+**修（模型表 8 条 → 6 条：删重复槽位 official、下架老模型 V4.1 Flash、V4 Flash 显示名去后缀）**
+
+- 删掉重复槽位 `deepseek-v4.1-flash-official`：2026-12-30 连打 3 次，响应体 `model` 与响应头 `marvis-actual-model` 都是 `deepseek-v4.1-flash-external`，上游已把这条并进 external；旧配置 / 旧路由里写着它的仍能归一，不会 400
+- 下架老模型槽位 `deepseek-v4.1-flash-external`（DeepSeek V4.1 Flash 261017 版）：2026-12-30 探针复测槽位仍 200，所以旧槽位名、旧显示名（`deepseek-v4-1-flash-261017-antidowngrade` 等）、旧数字下标 `1` `2` 全部继续归一到它 —— 已有路由不断、也不静默换成别的模型；只是不再出现在新装 / 重置后的模型列表里
+- `deepseek-v4-flash-volcengine` 的显示名去掉 volcengine 后缀，改成 `DeepSeek V4 Flash`；**发给上游的 `model` 仍是槽位名** `deepseek-v4-flash-volcengine`，旧显示名（= 槽位名）照常归一，已有路由不断
+- 旧数字下标 `0`…`7` 按 0.2.63 的顺序锁死（下标 `1` `2` 即已下架的 external / official）：删条目不重排，已有 `marvis/3` 这类路由不会被静默换成别的模型
+- `auto` 的注释按复测更新：2026-12-30 六次探测全部 `marvis-model-level: 2` → `server:290773`，别指望 auto 给 DeepSeek
+- `node scripts/probe-served-model.mjs` 修好单账号：magpie 把唯一账号存成 `marvis`（不是 `marvis#xxxxxx`），之前探针直接报「没有找到 marvis 账号」；默认探测槽位换成 `deepseek-v4-flash-volcengine`
+- README 重写，按 [README-TEMPLATE](./README-TEMPLATE.md) 的九段结构，长度删掉一半，实测与协议取证退回代码注释
+
 ## 0.2.63 — 2026-12-29
 
 **修（上游拒收 system / developer 角色消息本身；插件此前把每条请求当内容过滤重试 3 次再 503）**

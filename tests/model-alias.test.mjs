@@ -53,8 +53,11 @@ test("0.2.59 的两条 DeepSeek 4.1f 显示名 / 防降级名仍能归一，且�
     canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
     "旧主路由与旧防降级路由不能塌成同一个槽位",
   )
-  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external")
-  assert.equal(displayModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-official")
+  // 0.2.64：official 并进 external、external 老模型下架 —— 槽位上游仍 200（2026-12-30 探针复测），
+  // 旧名归一不过气，也不进 UNAVAILABLE_MODEL_IDS（进 denylist 会让 loader 本地 404，那才是断路由）
+  assert.equal(canonicalModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external", "已下架槽位名原样直通（上游仍可用）")
+  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external", "下架后不再有显示名，槽位名原样返回")
   assert.equal(displayModelId("main-auto"), "auto")
 })
 
@@ -77,11 +80,13 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
   }
 })
 
-test("0.2.60 的表：显示名 = 2026-12-18 实测实际模型名（两个例外见注释）", () => {
+test("0.2.60 的表：显示名 = 实测实际模型名（例外见注释）", () => {
   assert.equal(DISPLAY_BY_SLOT["main-auto"], "auto", "main-auto 按难度路由，不能冒充固定模型名")
-  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-external"], "deepseek-v4.1-flash-external")
-  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-official"], "deepseek-v4.1-flash-official")
-  assert.equal(DISPLAY_BY_SLOT["deepseek-v4-flash-volcengine"], "deepseek-v4-flash-volcengine")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-external"], undefined, "老模型 external 已下架（0.2.64）")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-official"], undefined, "official 已并进 external（0.2.64 删除）")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4-flash-volcengine"], "DeepSeek V4 Flash", "0.2.64 显示名去 volcengine 后缀")
+  assert.equal(canonicalModelId("DeepSeek V4 Flash"), "deepseek-v4-flash-volcengine", "新显示名能归一回槽位")
+  assert.equal(canonicalModelId("deepseek-v4-flash-volcengine"), "deepseek-v4-flash-volcengine", "旧显示名（= 槽位名）原样直通")
   assert.equal(DISPLAY_BY_SLOT["hy4"], "hy4")
   assert.equal(DISPLAY_BY_SLOT["hy4-flash"], "hy4-flash")
   assert.equal(DISPLAY_BY_SLOT["HY-Vision-2.0-instruct"], "HY-Vision-2.0-instruct")

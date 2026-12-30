@@ -216,13 +216,17 @@ const DEFAULT_OUTPUT = 32_000
  *       - `main-auto`：服务端自动路由（按难度选模型），不是某个固定模型
  *       - `venus-vision-llm`：上游实际 id 是内部号 `server:279790`（自报 Qwen3）
  *
- * ⚠ 2026-12-18 实测（逐槽位串行直连上游，间隔 1.5–2.2s）：
- *   main-auto → L1 `deepseek-v4.1-flash-external`（marvis-model-level: 1）；
- *               L2 `server:290773`（marvis-model-level: 2，自报通义千问 Qwen）；响应体 model 永远是 `default`。
+ * ⚠ 实测（逐槽位串行直连上游，间隔 1.5–2.2s）：
+ *   main-auto → 响应体 model 永远是 `default`，真实落点只在响应头里
+ *               （`marvis-actual-model` / `marvis-model-level` / `marvis-routed-model`）：
+ *               2026-12-18 见过 L1 `deepseek-v4.1-flash-external`（level 1）、
+ *               L2 `server:290773`（level 2，自报通义千问 Qwen）；
+ *               2026-12-30 复测 6 次（短句 / 长句各 2 次，另 2 次只读头）**全部是 L2 `server:290773`**
+ *               （`marvis-routed-model: qwen-finetune-Dpo-router-1112`）—— 别指望 auto 给 DeepSeek，
+ *               要固定模型就选下面的显式槽位。
  *               **没有任何一次落到 hy4 / hy4-flash** —— 客户端「Hy4、Deepseek V4.1 flash」是 11-22 的旧披露文案。
- *   deepseek-v4.1-flash-external / deepseek-v4.1-flash-official → 同名模型（两条固定通道；都能识图 + 调工具 + 三挡 reasoning_effort）
  *   deepseek-v4-flash-volcengine（原 `hy3-preview-agent` 槽位）→ 同名模型（12-17 还是 deepseek-v4-flash-ga-260731）；
- *     能识图 + 调工具，low/high/max 三挡 reasoning_effort 都 200
+ *     能识图 + 调工具，low/high/max 三挡 reasoning_effort 都 200；0.2.64 显示名去 volcengine 后缀
  *   hy4 → hy4（约 9–13s）；hy4-flash → hy4-flash（约 1–3s）；两者都能识图 + 调工具 + low/high/max 三挡都 200
  *   HY-Vision-2.0-instruct（原 `hunyuan-turbos-vision` 槽位）→ 同名模型：能识图，不吐 reasoning、不调工具
  *   venus-vision-llm → server:279790（自报 Qwen3）：能识图、能调工具，无 reasoning
@@ -233,22 +237,25 @@ const DEFAULT_OUTPUT = 32_000
  *   hy4-pro · hy4-turbo · hy4-flash-preview · hy4-flash-261017（400）
  *
  * 已下线、不再展示（旧路由仍可用，见 LEGACY_DISPLAY_ALIASES）：
- *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（与上面的显式槽位同一个模型，不重复列）
+ *   deepseek-v4.1-flash-external（DeepSeek V4.1 Flash 261017 版，老模型）→ 0.2.64 下架；槽位上游仍 200
+ *     （2026-12-30 探针复测），旧名 / 旧数字下标 1、2 继续归一到它；official 实测已被上游并进这条
+ *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（同一个模型，不重复列）
  *   hy3-preview-agent → deepseek-v4-flash-volcengine；hy3-preview-agent-real → hy4-flash
- *   app-auto → deepseek-v4.1-flash-official；file-auto / computer-auto / browser-auto → deepseek-v4.1-flash-external
+ *   app-auto / file-auto / computer-auto / browser-auto → deepseek-v4.1-flash-external（official 已并进 external）
  *   hunyuan-2.0-instruct-20251111 → 200，但响应头 actual 是 hy4-flash、无 reasoning（hy4-flash 的旧入口，不重复列）
  */
 const TABLE = [
   // ── 自动路由（默认）────────────────────────────────────────────
   // ⚠ 上下文窗口：实测 main-auto 发 400,000 字符（190,511 tokens）返回 200，
   //   已远超 config_defaults.yaml 声明的 128k —— 所以按 1M 声明（用户要求，出问题再调）。
-  // 它不是固定模型：L1/L2 两条分支实测不同（见上），所以显示名只叫 `auto`，不冒充任何模型名。
+  // 它不是固定模型：实测落点会变（见上），所以显示名只叫 `auto`，不冒充任何模型名。
   ["main-auto", "auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
 
-  // ── DeepSeek V4.1 Flash（两条固定通道）──────────────────────────
-  ["deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
-  ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
-  ["deepseek-v4-flash-volcengine", "deepseek-v4-flash-volcengine", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
+  // ── DeepSeek V4 Flash（0.2.64 起显示名去掉 volcengine 后缀）──
+  // ⚠ 键（显示名）与 `model` 字段分开：卡片/路由上看到 `DeepSeek V4 Flash`，
+  //   出网时发的仍是槽位名 `deepseek-v4-flash-volcengine`（`api.id` / `apiId`），
+  //   上游响应体 / `marvis-actual-model` 回的也是槽位名（见 SERVED_BY_SLOT）。
+  ["deepseek-v4-flash-volcengine", "DeepSeek V4 Flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
 
   // ── 混元 ────────────────────────────────────────────────────
   ["hy4", "hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4"] }],
@@ -289,10 +296,27 @@ function runtimeCost(price) {
  * 上游会回 `400 无效模型 id`。
  *
  * 新配置会改成按槽位名存，但用户已有的路由不能作废 —— 所以在 loader 里
- * 把纯数字 ID 映射回 TABLE 顺序对应的槽位，旧路由继续可用。
+ * 把纯数字 ID 映射回某个槽位，旧路由继续可用。
+ *
+ * ⚠ **这张表是 0.2.63 的 TABLE 顺序，不许跟着现在的 TABLE 重算**：0.2.64 删掉
+ *   `deepseek-v4.1-flash-official` 与 `deepseek-v4.1-flash-external` 后表内下标整体前移，
+ *   若还按 TABLE 派生，旧路由 `marvis/2`（当时是 official）会静默变成
+ *   `deepseek-v4-flash-volcengine` —— 换了模型还不报错。下标 1、2 仍指向 external
+ *   （official 实测就是它；external 槽位上游仍 200，只是不再展示），旧数字路由语义不变。
  */
+const LEGACY_TABLE_ORDER = [
+  "main-auto",
+  "deepseek-v4.1-flash-external",
+  "deepseek-v4.1-flash-external", // 原 deepseek-v4.1-flash-official（同一模型，已删）
+  "deepseek-v4-flash-volcengine",
+  "hy4",
+  "hy4-flash",
+  "HY-Vision-2.0-instruct",
+  "venus-vision-llm",
+]
+
 export const MODEL_ALIASES = Object.freeze(
-  Object.fromEntries(TABLE.map(([id], index) => [String(index), id])),
+  Object.fromEntries(LEGACY_TABLE_ORDER.map((id, index) => [String(index), id])),
 )
 
 /**
@@ -339,10 +363,11 @@ export const PLUGIN_OPTIONS = Object.freeze([])
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
  *
- * 显示名就是 2026-12-18 实测的实际模型名，所以默认 = 显示名。
- * 两个例外：
+ * 显示名通常就是实测的实际模型名，所以默认 = 显示名。三个例外：
  *   · `main-auto` → `null`：服务端按难度自动路由，没有固定落点
  *     （实测 L1 `deepseek-v4.1-flash-external`、L2 `server:290773`），没法断言「应该是什么」
+ *   · `deepseek-v4-flash-volcengine` → 槽位名本身：显示名是 `DeepSeek V4 Flash`（0.2.64
+ *     去掉 volcengine 后缀），但上游响应体 / `marvis-actual-model` 回槽位名，拿显示名比会假报警
  *   · `venus-vision-llm` → 上游实际 id `server:279790`（自报 Qwen3；显示名取了 `qwen3-vision`）
  *
  * @param {string} slot
@@ -350,6 +375,7 @@ export const PLUGIN_OPTIONS = Object.freeze([])
  */
 const SERVED_BY_SLOT = Object.freeze({
   "main-auto": null,
+  "deepseek-v4-flash-volcengine": "deepseek-v4-flash-volcengine",
   "venus-vision-llm": "server:279790",
 })
 
@@ -373,6 +399,9 @@ export const DISPLAY_BY_SLOT = Object.freeze(
  * 用户的路由组 / 旧配置里还写着旧名字（`marvis/deepseek-v4-1-flash-261017` 等），
  * 不归一就会被原样发给上游（`400 无效模型id`）或落进「默认表外保留」分支 ——
  * 等于升级即打断在用的路由。这里把旧名字都映射到**现在真正可用的槽位**。
+ *
+ * 0.2.64 下架的 `deepseek-v4.1-flash-external` 不在表里：它的「旧显示名」就是槽位名本身，
+ * `canonicalModelId` 原样返回槽位名（上游仍 200）—— 不需要别名也不打断路由。
  */
 const LEGACY_DISPLAY_ALIASES = Object.freeze({
   // 0.2.59 的 main-auto 显示名 → main-auto（现在显示 `auto`）
@@ -382,6 +411,9 @@ const LEGACY_DISPLAY_ALIASES = Object.freeze({
   "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4.1-flash-external",
   "deepseek-v4-pro-202606": "deepseek-v4.1-flash-external",
   "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
+  // 0.2.64 删掉的重复槽位 official（上游已并进 external）→ external 槽位
+  //   （该槽位 0.2.64 也下架了，但上游仍 200：归一到它，旧路由不断、不静默换模型）
+  "deepseek-v4.1-flash-official": "deepseek-v4.1-flash-external",
   // 0.2.59 的 hy3-preview-agent 显示名 → 现在的实际模型
   "deepseek-v4-flash-ga-260731": "deepseek-v4-flash-volcengine",
   "hy3-preview-agent": "deepseek-v4-flash-volcengine",
