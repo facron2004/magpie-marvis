@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.65 — 2026-12-30
+
+**修（0.2.64 删错了对象：恢复 V4.1 Flash 1017；要删的「261017 旧名字」改为停用拦截）**
+
+- 恢复 0.2.64 误下架的 `deepseek-v4.1-flash-external`，卡片显示名 `DeepSeek V4.1 Flash 1017`（实际模型 261017 版），模型表 6 条 → 7 条 —— 0.2.64 把「要删的 261017 老模型」误认成了这条现役槽位；发上游的 `model` 仍是槽位名，路由写显示名或槽位名都能用
+- 停用 261017 旧名字条目：`deepseek-v4-1-flash-261017`、`deepseek-v4-1-flash-261017-antidowngrade`、`deepseek-v4-1-flash-261017 (防降级)` 从归一表移进不可用名单 —— 旧配置 / 旧路由里写着它们的会被清掉，请求它们直接本地 404（提示重新选模型），不再默默归一到 main-auto / external 续命
+- ⚠ 还配着上述旧名字的客户端（如 Codex 里挂的 `marvis/deepseek-v4-1-flash-261017-antidowngrade`）升级后第一次请求会 404，重新选一次模型（选 `DeepSeek V4.1 Flash 1017` 或槽位名 `deepseek-v4.1-flash-external`）即可恢复 —— 这就是「删掉旧条目」的预期表现
+- `DeepSeek V4 Flash` 显示名去 volcengine 后缀等 0.2.64 的其余变化保持不变
+
 ## 0.2.64 — 2026-12-30
 
 **修（模型表 8 条 → 6 条：删重复槽位 official、下架老模型 V4.1 Flash、V4 Flash 显示名去后缀）**

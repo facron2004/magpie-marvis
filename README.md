@@ -1,10 +1,10 @@
 # 腾讯 Marvis TENCENT · magpie 供应商插件
 
-**把腾讯 Marvis（应用宝 AI 助手）背后的 DeepSeek V4 Flash、混元 Hy4 和 Qwen3 接进 [magpie](https://usemagpie.ai) / OpenCode —— 不用 API key，用 QQ 或微信登录。**
+**把腾讯 Marvis（应用宝 AI 助手）背后的 DeepSeek V4.1 Flash、DeepSeek V4 Flash、混元 Hy4 和 Qwen3 接进 [magpie](https://usemagpie.ai) / OpenCode —— 不用 API key，用 QQ 或微信登录。**
 
 ```
-6 个模型    auto 自动路由 + DeepSeek ×1 + 混元 Hy4 ×2 + 视觉 ×2
-1M 上下文   四条主力（两条视觉是 32k）
+7 个模型    auto 自动路由 + DeepSeek ×2 + 混元 Hy4 ×2 + 视觉 ×2
+1M 上下文   五条主力（两条视觉是 32k）
 1000 万/天  一个号的计费 token；缓存免费、输入输出五折 ≈ 实际 2000 万–5000 万
 免 API key  QQ / 微信授权即用，登录态存在 ~/.config/magpie/plugin-auth.json
 ```
@@ -29,6 +29,7 @@
 | 发行商 | 代表模型 | 上下文 | 工具 | 识图 |
 |---|---|---|---|---|
 | 腾讯路由 | `auto` | 1M | ✓ | ✓ |
+| DeepSeek | `DeepSeek V4.1 Flash 1017` | 1M | ✓ | ✓ |
 | DeepSeek | `DeepSeek V4 Flash` | 1M | ✓ | ✓ |
 | 混元 | `hy4` | 1M | ✓ | ✓ |
 | 混元 | `hy4-flash` | 1M | ✓ | ✓ |
@@ -38,8 +39,8 @@
 三条要知道的：
 
 - **`auto` 不保证给 DeepSeek** —— 服务端按难度路由，实测目前全落到 L2 的 Qwen 微调路由；要 DeepSeek 就选下面那条
-- **`DeepSeek V4 Flash` 只是显示名，不是上游 id** —— 发出去的 `model` 仍是槽位名 `deepseek-v4-flash-volcengine`；路由里写哪个都能用
-- **老模型 `deepseek-v4.1-flash-external`（DeepSeek V4.1 Flash 261017 版）已下架** —— 2026-12-30 探针复测上游槽位仍 200，旧显示名、旧槽位名、旧数字下标都还能归一，已有路由不会断
+- **`DeepSeek V4.1 Flash 1017` 只是显示名，不是上游 id** —— 发出去的 `model` 仍是槽位名 `deepseek-v4.1-flash-external`（同一个模型，261017 版）；路由里写哪个都能用。`DeepSeek V4 Flash` 同理：上游槽位名是 `deepseek-v4-flash-volcengine`
+- **261017 旧名字条目已停用** —— `deepseek-v4-1-flash-261017`（及 `-antidowngrade` 等变体）不再归一续命：旧配置里会被清掉，请求它们直接本地 404；还挂着的客户端（如 Codex 里那条）重选一次 `DeepSeek V4.1 Flash 1017` 即可
 
 > 全量目录以 `magpie plugin list` 为准；模型随平台上下架，这里只列当前实测在的。
 
@@ -71,7 +72,7 @@ magpie plugin add magpie-marvis
 # 确认装上了
 magpie plugin list
 # magpie-marvis  on
-#   marvis (腾讯 Marvis TENCENT, 6 models)  signed in as <账号>
+#   marvis (腾讯 {{PERSON_w09ndzcs}} TENCENT, 7 models)  signed in as <账号>
 ```
 
 ## 常见问题

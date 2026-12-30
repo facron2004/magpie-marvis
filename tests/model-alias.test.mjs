@@ -13,12 +13,17 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
-import { MODEL_ALIASES, canonicalModelId, displayModelId, DISPLAY_BY_SLOT } from "../src/context.mjs"
+import {
+  MODEL_ALIASES,
+  canonicalModelId,
+  displayModelId,
+  isUnavailableModel,
+  DISPLAY_BY_SLOT,
+} from "../src/context.mjs"
 
 test("数字 ID 按 TABLE 顺序映射到槽位名", () => {
   assert.equal(canonicalModelId("0"), "main-auto")
   assert.equal(canonicalModelId("7"), "venus-vision-llm")
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto", "旧显示名也要归一成槽位")
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
 })
 
@@ -42,27 +47,33 @@ test("旧显示名 deepseek-v4-pro-202606 仍能归一（改名不打断已有�
   assert.equal(canonicalModelId("deepseek-v4-pro-202606"), "deepseek-v4.1-flash-external")
 })
 
-test("0.2.59 的两条 DeepSeek 4.1f 显示名 / 防降级名仍能归一，且不塌成同一个槽位", () => {
-  // 0.2.59: main-auto 显示名 deepseek-v4-1-flash-261017；防降级条目（deepseek-v4-pro-external 槽位）
-  // 显示名 deepseek-v4-1-flash-261017-antidowngrade。现在它们分别落到两个真实槽位。
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto")
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"), "deepseek-v4.1-flash-external")
-  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4.1-flash-external")
-  assert.notEqual(
-    canonicalModelId("deepseek-v4-1-flash-261017"),
-    canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
-    "旧主路由与旧防降级路由不能塌成同一个槽位",
-  )
-  // 0.2.64：official 并进 external、external 老模型下架 —— 槽位上游仍 200（2026-12-30 探针复测），
-  // 旧名归一不过气，也不进 UNAVAILABLE_MODEL_IDS（进 denylist 会让 loader 本地 404，那才是断路由）
-  assert.equal(canonicalModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-external")
-  assert.equal(canonicalModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external", "已下架槽位名原样直通（上游仍可用）")
-  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external", "下架后不再有显示名，槽位名原样返回")
-  assert.equal(displayModelId("main-auto"), "auto")
+test("0.2.65：261017 旧名字停用（不再归一续命，请求本地 404）", () => {
+  // 0.2.59 时代这些是显示名（main-auto 显示 deepseek-v4-1-flash-261017；防降级条目显示
+  // …-antidowngrade），之前被归一到 main-auto / external 默默续命。用户要求删掉这些旧条目：
+  // canonicalModelId 原样返回 + isUnavailableModel 命中 → mergeModels 清条目、loader 本地 404。
+  for (const name of [
+    "deepseek-v4-1-flash-261017",
+    "deepseek-v4-1-flash-261017-antidowngrade",
+    "deepseek-v4-1-flash-261017 (防降级)",
+    "DEEPSEEK-V4-1-FLASH-261017", // 大小写不敏感
+    " deepseek-v4-1-flash-261017-antidowngrade ", // 首尾空白也拦
+  ]) {
+    assert.equal(isUnavailableModel(name), true, `${JSON.stringify(name)} 必须判为不可用`)
+  }
+  // 未归一的名字原样返回（denylist 判断靠它命中）
+  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"), "deepseek-v4-1-flash-261017-antidowngrade")
 })
 
-test("0.2.23/0.2.24 的中文后缀显示名仍能归一（改名不打断已有路由）", () => {
-  assert.equal(canonicalModelId("deepseek-v4-1-flash-261017 (防降级)"), "deepseek-v4.1-flash-external")
+test("现役 external 槽位（= DeepSeek V4.1 Flash 1017）不在停用名单里", () => {
+  // 0.2.64 曾把它误下架、0.2.65 恢复 —— 这条是现役的，绝不能再进 denylist
+  assert.equal(isUnavailableModel("deepseek-v4.1-flash-external"), false)
+  assert.equal(isUnavailableModel("DeepSeek V4.1 Flash 1017"), false)
+  assert.equal(canonicalModelId("DeepSeek V4.1 Flash 1017"), "deepseek-v4.1-flash-external", "显示名能归一回槽位")
+  assert.equal(displayModelId("deepseek-v4.1-flash-external"), "DeepSeek V4.1 Flash 1017", "显示名写实际版本，发上游仍是槽位名")
+  // 0.2.64：official 并进 external —— 旧 official 名仍归一到现役槽位
+  assert.equal(canonicalModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4.1-flash-external")
+  assert.equal(displayModelId("main-auto"), "auto")
 })
 
 test("0.2.59 其他旧显示名 / 旧槽位名 → 当前实际模型槽位", () => {
@@ -82,7 +93,7 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
 
 test("0.2.60 的表：显示名 = 实测实际模型名（例外见注释）", () => {
   assert.equal(DISPLAY_BY_SLOT["main-auto"], "auto", "main-auto 按难度路由，不能冒充固定模型名")
-  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-external"], undefined, "老模型 external 已下架（0.2.64）")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-external"], "DeepSeek V4.1 Flash 1017", "0.2.65 恢复：实际模型 261017 版，显示名写 1017")
   assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-official"], undefined, "official 已并进 external（0.2.64 删除）")
   assert.equal(DISPLAY_BY_SLOT["deepseek-v4-flash-volcengine"], "DeepSeek V4 Flash", "0.2.64 显示名去 volcengine 后缀")
   assert.equal(canonicalModelId("DeepSeek V4 Flash"), "deepseek-v4-flash-volcengine", "新显示名能归一回槽位")

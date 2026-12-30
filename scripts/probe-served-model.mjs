@@ -25,7 +25,7 @@ import { join } from "node:path"
 import { llmHeaders } from "../src/marvis/protocol.mjs"
 import { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel } from "../src/context.mjs"
 
-const DEFAULT_SLOTS = ["main-auto", "deepseek-v4-flash-volcengine", "hy4", "hy4-flash"]
+const DEFAULT_SLOTS = ["main-auto", "deepseek-v4.1-flash-external", "hy4", "hy4-flash"]
 const TIMEOUT_MS = 60_000
 
 function parseArgs(argv) {
@@ -36,7 +36,7 @@ function parseArgs(argv) {
     else if (a === "--slots") out.slots = String(argv[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     else if (a.startsWith("--slots=")) out.slots = a.slice(8).split(",").map((s) => s.trim()).filter(Boolean)
     else if (a === "-h" || a === "--help") {
-      console.log("用法: node scripts/probe-served-model.mjs [--slots main-auto,deepseek-v4-flash-volcengine,hy4,hy4-flash] [--json]")
+      console.log("用法: node scripts/probe-served-model.mjs [--slots main-auto,deepseek-v4.1-flash-external,hy4,hy4-flash] [--json]")
       process.exit(0)
     }
   }
@@ -163,7 +163,7 @@ if (args.json) {
     console.log(`${mark} ${r.account.padEnd(18)} ${r.slot.padEnd(26)} 声明 ${want.padEnd(38)} 实服务 ${got}`)
     if (r.declared !== null && !r.ok && r.served) {
       console.log(`     ↳ 实际服务的模型和显示名对不上：${r.served}（显示名是 ${r.declared}）`)
-      console.log(`       换一条固定映射的显式槽位：deepseek-v4-flash-volcengine 或 hy4 / hy4-flash`)
+      console.log(`       换一条固定映射的显式槽位：deepseek-v4.1-flash-external 或 hy4 / hy4-flash`)
     }
   }
   console.log()
