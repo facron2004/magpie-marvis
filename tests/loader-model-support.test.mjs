@@ -209,6 +209,21 @@ test("旧防降级显示名 deepseek-v4-1-flash-261017-antidowngrade → deepsee
   }
 })
 
+test("已下架的 deepseek-v4.1-flash-external 槽位仍放行出网（下架 ≠ 本地拦截）", async () => {
+  // 0.2.64 把老模型 external 移出目录，但槽位上游仍 200（2026-12-30 探针复测）：
+  // 不在 UNAVAILABLE_MODEL_IDS 里，绝不能本地 404 —— 那才是打断已有路由。
+  const s = stubFetch(() => upstreamOk())
+  try {
+    const req = requestFor("deepseek-v4.1-flash-external", false)
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 1, "下架槽位必须照常出网")
+    assert.equal(JSON.parse(s.calls[0].init.body).model, "deepseek-v4.1-flash-external")
+  } finally {
+    s.restore()
+  }
+})
+
 test("旧数字下标 0 → main-auto 正常出网（旧路由不作废）", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
@@ -238,8 +253,8 @@ test("内部槽位 main-auto 本身仍被接受（兼容），但显示名不是
   }
 })
 
-test("TABLE 里 8 条槽位 / 显示名 / 旧下标全部放行（当前正常的 8 个模型不许被闸掉）", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 8)
+test("TABLE 里 6 条槽位 / 显示名 / 旧下标全部放行（当前正常的 6 个模型不许被闸掉）", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 6)
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
 
   const cases = []
