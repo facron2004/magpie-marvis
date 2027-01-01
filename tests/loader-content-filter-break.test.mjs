@@ -79,7 +79,7 @@ test("chat: 最后一个 user 消息里的 lsf / ply 被 U+2060 打断，上游�
     const sent = lastUserText(s.calls[0].body)
     assert.ok(sent.includes("\u2060"), "出网请求里应插入 U+2060")
     assert.equal(upstreamWouldFilter(sent), false, "改写后不应再命中上游过滤")
-    assert.equal(s.calls[0].body.messages[1].content, "please reply", "更早的 user 消息保持原样")
+    assert.equal(s.calls[0].body.messages.find((m) => m.role === "user").content, "please reply", "更早的 user 消息保持原样")
   } finally {
     s.restore()
   }
@@ -104,7 +104,8 @@ test("chat: 内容块数组逐块改写，其余块不动", async () => {
         }],
       }),
     })
-    const blocks = s.calls[0].body.messages[0].content
+    const userMsg = s.calls[0].body.messages.find((m) => m.role === "user")
+    const blocks = userMsg.content
     assert.equal(upstreamWouldFilter(blocks[0].text), false)
     assert.equal(upstreamWouldFilter(blocks[2].text), false)
     assert.deepEqual(blocks[1], { type: "image_url", image_url: "data:image/png;base64,AAAA" })
@@ -135,7 +136,13 @@ test("没有命中串时请求体保持不变", async () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hello world" }] }),
     })
-    assert.deepEqual(s.calls[0].body, { model: "main-auto", stream: false, messages: [{ role: "user", content: "hello world" }] })
+    const sent = s.calls[0].body
+    assert.equal(sent.model, "main-auto")
+    assert.equal(sent.stream, false)
+    assert.equal(sent.messages.length, 2, "自动补一条官方 system + 原 user")
+    assert.equal(sent.messages[0].role, "system")
+    assert.ok(sent.messages[0].content.startsWith("# 角色定位"))
+    assert.deepEqual(sent.messages[1], { role: "user", content: "hello world" })
   } finally {
     s.restore()
   }

@@ -5,7 +5,7 @@
 //
 // 0.2.60（实测）：模型表按实际服务的模型重写；0.2.64 删掉与 external 重复的 official、
 // V4 Flash 显示名去掉 volcengine 后缀；0.2.65 恢复 0.2.64 误下架的 external（= 1017），
-// 并停用 261017 旧名字（进 denylist），共 7 条：
+// 并停用 261017 旧名字（进 denylist），共 7 条；0.2.66 新增 Flash 1214 / H20 后共 9 条：
 //   auto / DeepSeek V4.1 Flash 1017（槽位 deepseek-v4.1-flash-external） /
 //   DeepSeek V4 Flash（槽位 deepseek-v4-flash-volcengine） / hy4 / hy4-flash /
 //   HY-Vision-2.0-instruct / qwen3-vision
@@ -41,7 +41,7 @@ import { mergeModels } from "../src/hooks/config.mjs"
 const defaults = staticModels()
 const defaultKeys = Object.keys(defaults).sort()
 
-// 0.2.65 的 7 条默认模型（顺序 = TABLE 顺序；第二、三条键是显示名，发上游用槽位名）
+// 0.2.66 的 9 条默认模型（顺序 = TABLE 顺序；后面带显示名的键发上游用槽位名）
 const MODEL_NAMES = [
   "auto",
   "DeepSeek V4.1 Flash 1017",
@@ -50,6 +50,8 @@ const MODEL_NAMES = [
   "hy4-flash",
   "HY-Vision-2.0-instruct",
   "qwen3-vision",
+  "DeepSeek V4.1 Flash 1214",
+  "DeepSeek V4.1 Flash H20",
 ]
 
 // ── 1. denylist 条目清除 ─────────────────────────────────────────
@@ -154,7 +156,7 @@ test("真实显示名保留：默认合并后 key、id、name 三者一致且是
   }
   assert.equal(merged["auto"].apiId, "main-auto", "apiId 才允许是上游槽位名 main-auto")
   assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
-  assert.equal(Object.keys(defaults).length, 7, "0.2.65 对外静态目录 7 条")
+  assert.equal(Object.keys(defaults).length, 9, "0.2.66 对外静态目录 9 条")
 })
 
 test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto，用户字段优先", () => {
@@ -320,9 +322,9 @@ test("HY-Vision-2.0-instruct 不声明 tool_call（实测不调工具）", () =>
   assert.equal(providerModels()["qwen3-vision"].capabilities.toolcall, true)
 })
 
-test("0.2.65 的 7 条模型：能力声明与实测一致", () => {
+test("0.2.66 的 9 条模型：能力声明与实测一致", () => {
   assert.deepEqual(MODEL_NAMES.sort(), defaultKeys)
-  for (const name of ["auto", "DeepSeek V4.1 Flash 1017", "DeepSeek V4 Flash", "hy4", "hy4-flash", "HY-Vision-2.0-instruct", "qwen3-vision"]) {
+  for (const name of ["auto", "DeepSeek V4.1 Flash 1214", "DeepSeek V4.1 Flash 1017", "DeepSeek V4.1 Flash H20", "DeepSeek V4 Flash", "hy4", "hy4-flash", "HY-Vision-2.0-instruct", "qwen3-vision"]) {
     assert.ok(defaults[name], `缺模型 ${name}`)
     assert.equal(defaults[name].attachment, true, `${name} 实测能识图`)
     assert.equal(defaults[name].modalities.input.includes("image"), true)
@@ -342,6 +344,10 @@ test("expectedServedModel：显示名 = 实测模型名；main-auto 返回 null�
   assert.equal(expectedServedModel("main-auto"), null, "main-auto 按难度路由，没有固定落点")
   // external / volcengine 显示名 ≠ 槽位名，都按槽位名断言（上游响应只回槽位名）
   assert.equal(expectedServedModel("deepseek-v4.1-flash-external"), "deepseek-v4.1-flash-external", "上游只回槽位名，不能拿显示名去比")
+  assert.equal(expectedServedModel("deepseek-v4-flash-official"), "deepseek-v4-flash-official")
+  assert.equal(expectedServedModel("deepseek-v4.1-flash-h20"), "deepseek-v4.1-flash-h20")
+  assert.equal(expectedServedModel("deepseek-v4-flash-official"), "deepseek-v4-flash-official")
+  assert.equal(expectedServedModel("deepseek-v4.1-flash-h20"), "deepseek-v4.1-flash-h20")
   assert.equal(expectedServedModel("deepseek-v4-flash-volcengine"), "deepseek-v4-flash-volcengine", "显示名去后缀后，声明值仍是槽位名（防探针假报警）")
   assert.equal(canonicalModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-external")
   assert.equal(expectedServedModel("hy4"), "hy4")

@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.66 — 2027-01-01
+
+**修（2027-01-01 上游新规：必须带官方 Marvis system 前缀、任何非空 tools 都被 4100406 拒；0.2.65 的 system→user 方案因此全部失败）**
+
+- 新增 `src/marvis/official-system.mjs`（官方 Marvis system 提示词前缀，3356 字）与 `src/marvis/system-prefix.mjs`：出网前确保请求里有一条 `role: "system"` 消息且以官方前缀开头（实测需 ≥3350 字，3200 字仍 403）；用户自己的 system/developer 文本合并后原样保留在官方前缀之后，没有 system 时自动补官方前缀，已带前缀不重复注入；Anthropic 顶层 `system`、Responses 顶层 `instructions` 同样处理
+- 新增 `src/marvis/tool-bridge.mjs`：2027-01-01 起任何非空 `tools` 字段都返回 4100406 —— 出网前删除 `tools` / `tool_choice` / `functions` 等字段，把工具定义与 `<tool_call>` 调用协议写进最后一条 user 消息，历史里的 `assistant.tool_calls` 与 `role: "tool"` 摊平成文本；响应里的 `<tool_call>` 块还原成标准 OpenAI `tool_calls`（非流式 JSON + 流式 SSE 都支持，兼容未闭合块与裸换行参数；流式桥接先整条读完再重发）
+- loader 移除 0.2.63 的 system/developer→user 转换，接入官方前缀注入与工具桥接（仅官方网关；自定义上游 `MARVIS_UPSTREAM_*` 原样转发）；4100406 仍按不可重试 400 `upstream_request_rejected` 返回
+- 模型表 7 → 9 条：新增 `DeepSeek V4.1 Flash 1214`（槽位 `deepseek-v4-flash-official`，2027-01-01 实测 200，带 reasoning）与 `DeepSeek V4.1 Flash H20`（槽位 `deepseek-v4.1-flash-h20`）；`deepseek-v4-pro-external` / `deepseek-v4-pro-official` / `deepseek-v4.1-flash-router` / `deepseek-v4-pro-202606` 归一到 H20（实测落点 `deepseek-v4.1-flash-h20` / actual `deepseek-v4.1-flash-router`），`deepseek-v4.1-flash-official` 仍并进 external；现有 7 条未改名
+- 自查探针 `scripts/probe-served-model.mjs` 补官方 system 前缀并新增默认探测槽位；新增 / 重写 `official-system` / `tool-bridge` 测试，更新模型表与 loader 测试（238 项：234 过、4 skip、0 失败）
+
 ## 0.2.65 — 2026-12-30
 
 **修（0.2.64 删错了对象：恢复 V4.1 Flash 1017；要删的「261017 旧名字」改为停用拦截）**

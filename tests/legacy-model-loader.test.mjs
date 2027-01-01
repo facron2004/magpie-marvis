@@ -223,11 +223,11 @@ test("上游只说「无效模型id」没有业务码时也归入 404（fetch �
 })
 
 // ─────────────────────────────────────────────────────────────
-// ④ TABLE 7 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
+// ④ TABLE 9 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
 // ─────────────────────────────────────────────────────────────
 
-test("TABLE 7 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 7)
+test("TABLE 9 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 9)
   // 旧下标是 0.2.63 的 8 格契约，删掉 official 后仍保留 8 个键（下标 2 落到 external）
   assert.equal(Object.keys(MODEL_ALIASES).length, 8)
   assert.equal(DEFAULT_MODEL, "main-auto", "main-auto 仍是内部槽位")
