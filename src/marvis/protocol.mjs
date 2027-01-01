@@ -12,7 +12,7 @@
 
 import { createHash, randomUUID } from "node:crypto"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, BASE } from "../context.mjs"
-import { uskeyOfTracked, qimei36 } from "./fingerprint.mjs"
+import { uskeyOf, qimei36 } from "./fingerprint.mjs"
 
 function hex32() {
   return randomUUID().replace(/-/g, "")
@@ -54,7 +54,7 @@ export function requestIdentity(acct, opts = {}) {
  * @returns {Promise<string>}
  */
 export async function marvisExt(acct, identity) {
-  const uskey = await uskeyOfTracked(acct, identity)
+  const uskey = await uskeyOf(acct, identity)
   const qimei = qimei36(acct)
   // 设备形态跟随真实系统：在 Mac 上用 Windows 的身份反而更容易被关联判定
   const onMac = process.platform === "darwin"
