@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.69 — 2027-01-01
+
+**修（上游过早以 `length` 截断：远未用满 `max_tokens` 就返回 finish_reason=length，桥接层自动重问，减少 DSH/Pi 误报“输出 token 上限”）**
+
+- `src/marvis/tool-bridge.mjs` 流式桥接新增“过早 length 截断”重问：`finish_reason === "length"` 且上游 `usage.completion_tokens` 明显小于请求的 `max_tokens`（留 10% 且至少 1024 token 余量）时，用同一请求重发一次（`PREMATURE_LENGTH_RETRIES = 1`）；已下发的 reasoning 保留，正文与 tool_calls 取重问后的结果，只在最后一次尝试发送 `finish_reason` 与 `[DONE]`。实测 DSH 会话在 ~35 万上下文、`max_completion_tokens: 32000` 下两次被上游截断为 3199 / 1 token 且 `finish_reason: length`，同一请求回放可正常产出 9879 token 的 `tool_calls`；真正用满 `max_tokens`（reasoning 吃光预算）的 length 不重问
+- `src/hooks/loader.mjs` 从请求体读取 `max_tokens` / `max_completion_tokens` / `max_output_tokens` 传给桥接层用于判定，空回复重问逻辑保持不变
+- 回归：`tests/tool-bridge.test.mjs` 新增过早 length 重问成功、正文非空但过早 length 重问、真正用满 max_tokens 的 length 不重问、loader 端到端重问共 4 项；全量 254 项（250 过、4 skip、0 失败）
+
 ## 0.2.68 — 2027-01-01
 
 **修（上游偶发「只回 reasoning、没有正文/工具调用」的空回复：桥接层自动重问，不再把 “an empty reply” 直接抛给 Pi/DSH）**
