@@ -265,7 +265,10 @@ function detectQimeiFromClient() {
  */
 export function qimei36(common = {}) {
   const openid = String(common.login_openid ?? "")
-  const mode = String(process.env.MARVIS_QIMEI36_MODE || "").trim().toLowerCase()
+  // ⚠ 默认走 openid 模式：**按 openid 派生一台插件自己的虚拟设备**，
+  //   不要用官方客户端的 qimei36 —— 共用设备时，客户端登录会顶掉反代会话、风控也会连坐
+  //   （2027-01-01 实测）。需要改回客户端设备时设 MARVIS_QIMEI36_MODE=client。
+  const mode = String(process.env.MARVIS_QIMEI36_MODE || "openid").trim().toLowerCase()
   // 按 openid 的虚拟设备（在线申请，落盘缓存）：MARVIS_QIMEI36_MODE=openid 时优先。
   // 其它模式下它只作为函数末尾「本地取不到」时的最后兜底。
   if (openid && mode === "openid") {
@@ -484,7 +487,7 @@ export async function uskeyOf(acct = {}, identity = {}) {
   //    其它模式 → 本地取不到 qimei36 时兜底尝试一次（失败不抛，走原兜底）。
   const openid = common.login_openid
   if (openid) {
-    const qimeiMode = String(process.env.MARVIS_QIMEI36_MODE || "").trim().toLowerCase()
+    const qimeiMode = String(process.env.MARVIS_QIMEI36_MODE || "openid").trim().toLowerCase()
     if (qimeiMode === "openid" || !qimei36(common)) {
       await ensureQimei36Online(openid)
     }

@@ -124,11 +124,13 @@ function oauthLogin(loginType, label, instructions) {  return {
     type: "oauth",
     label,
     async authorize() {
-      // ⚠ 用 **Beacon SDK 当前这台设备** 的 guid，而不是随机生成：
-      //   票据是这张设备签的，上游按「设备 + 账号」校验。
-      //   登录用别的 guid → 会话与出票设备对不上 → 403 风控 / 401 登录态过期
-      //   （2026-12-17 实测）。取不到 SDK 设备时才退回随机 guid。
-      const guid = sdkDeviceGuid() || newDeviceGuid()
+      // ⚠ 用**插件自己的**虚拟设备 guid（随机生成，随账号存进 metadata），
+      //   **不要**用官方客户端的 SDK 设备 guid：
+      //   ① 同一台设备只保留一个有效登录态 —— 官方客户端一登录，反代会话立刻被顶掉
+      //      （2027-01-01 实测：客户端 21:25 登录后，反代 401 登录态过期，续期 -107）；
+      //   ② 风控也按设备判 —— 共用设备时，客户端的用量会把反代一起拖进风控窗口。
+      //   设备成对自洽即可：会话绑这个 guid，票据绑虚拟 qimei36（见 fingerprint.mjs 的 openid 模式）。
+      const guid = newDeviceGuid()
       const url = authorizeUrl(loginType, guid)
       // 用 QQ/微信 回传的 state 关联这次登录与 guid（WX 的 state 本身就是 guid）
       const state = stateOfUrl(url) || guid
@@ -205,7 +207,7 @@ function manualPasteLogin(loginType, label, instructions) {
     type: "oauth",
     label,
     async authorize() {
-      const guid = sdkDeviceGuid() || newDeviceGuid()
+      const guid = newDeviceGuid()
       const url = authorizeUrl(loginType, guid)
       pendingManual.remember(stateOfUrl(url) || guid, guid)
       return {
