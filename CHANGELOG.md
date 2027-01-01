@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.70 — 2027-01-01
+
+**修（2027-01-01 18:29 起上游要求 system 前缀必须包含「## Windows 环境身份补充」段，旧 3356 字前缀全被 4100406 拒，客户端表现为 400 upstream_request_rejected）**
+
+- `src/marvis/official-system.mjs` 换成含「## Windows 环境身份补充」段的 3535 字 Windows 客户端前缀（实测旧 3356 字版与旧前缀加字凑长度都仍 403，看的是这段内容；新版最小请求 200）
+- `src/marvis/system-prefix.mjs`、`src/hooks/loader.mjs` 注释同步；`tests/official-system.test.mjs` 增加「包含 Windows 环境身份补充段且 >=3535 字」的回归断言
+- 回归：全量 254 项（250 过、4 skip、0 失败）
+
 ## 0.2.69 — 2027-01-01
 
 **修（上游过早以 `length` 截断：远未用满 `max_tokens` 就返回 finish_reason=length，桥接层自动重问，减少 DSH/Pi 误报“输出 token 上限”）**

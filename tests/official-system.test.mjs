@@ -8,8 +8,9 @@ import assert from "node:assert/strict"
 import { OFFICIAL_SYSTEM_PREFIX, OFFICIAL_SYSTEM_MARKER } from "../src/marvis/official-system.mjs"
 import { ensureOfficialSystem, hasOfficialPrefix } from "../src/marvis/system-prefix.mjs"
 
-test("官方前缀内容与标记存在（前缀够长，实测 >=3350 字才被上游接受）", () => {
-  assert.ok(OFFICIAL_SYSTEM_PREFIX.length >= 3350)
+test("官方前缀内容与标记存在（2027-01-01 18:29 起必须含「Windows 环境身份补充」段，3535 字）", () => {
+  assert.ok(OFFICIAL_SYSTEM_PREFIX.length >= 3535)
+  assert.ok(OFFICIAL_SYSTEM_PREFIX.includes("## Windows 环境身份补充"))
   assert.equal(OFFICIAL_SYSTEM_MARKER, "# 角色定位")
   assert.ok(OFFICIAL_SYSTEM_PREFIX.startsWith(OFFICIAL_SYSTEM_MARKER))
   assert.equal(hasOfficialPrefix(OFFICIAL_SYSTEM_PREFIX), true)
