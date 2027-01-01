@@ -12,7 +12,7 @@
 
 import { createHash, randomUUID } from "node:crypto"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, BASE } from "../context.mjs"
-import { uskeyOf, qimei36 } from "./fingerprint.mjs"
+import { uskeyOfTracked, qimei36 } from "./fingerprint.mjs"
 
 function hex32() {
   return randomUUID().replace(/-/g, "")
@@ -31,7 +31,9 @@ export function requestIdentity(acct, opts = {}) {
   const conversationId = opts.conversationId || `conv_${hex32()}`
   const responseId = opts.responseId || `resp_${hex32()}`
   const nonce = opts.nonce || randomUUID()
-  const loginType = String(opts.loginType || acct?.loginType || "1")
+  // ⚠ 只认 `6`：官方客户端发 chat 时 Ual-Access-Login-Type 恒为 6（LOGIN_TYPE_PC_MARVIS），
+  //   与账号是 QQ 还是微信登录无关。用账号自己的 1/2 会让票据与请求头绑错身份 → 4100404。
+  const loginType = String(process.env.MARVIS_LOGIN_TYPE || "6")
   const busInfo = [
     `marvisAgentTag=${agentTag}`,
     `marvisConversationID=${conversationId}`,
@@ -52,7 +54,7 @@ export function requestIdentity(acct, opts = {}) {
  * @returns {Promise<string>}
  */
 export async function marvisExt(acct, identity) {
-  const uskey = await uskeyOf(acct, identity)
+  const uskey = await uskeyOfTracked(acct, identity)
   const qimei = qimei36(acct)
   // 设备形态跟随真实系统：在 Mac 上用 Windows 的身份反而更容易被关联判定
   const onMac = process.platform === "darwin"
@@ -64,7 +66,8 @@ export async function marvisExt(acct, identity) {
     guid: acct.guid ?? "",
     uskey,
     nonce: identity.nonce,
-    reqScene: 1,
+    // 主 chat 是 0；memory 那类子场景才是 1（官方样本：主 chat reqScene 0）
+    reqScene: Number(process.env.MARVIS_REQ_SCENE ?? 0),
     taskType: "user",
     clientVersion: acct.clientVersion || process.env.MARVIS_CLIENT_VERSION || "1.60.3400.795",
     clientPlatform: process.env.MARVIS_CLIENT_PLATFORM || (onMac ? "Mac" : "Windows"),
@@ -110,7 +113,7 @@ export async function llmHeaders(acct, opts = {}) {
     "Marvis-Conversation-ID": identity.conversationId,
     "Marvis-Response-ID": identity.responseId,
     "Marvis-Scene": identity.scene,
-    "Marvis-Model-Level": "1",
+    // ⚠ 官方请求头里没有 Marvis-Model-Level（2026-12-17 线格式抓包核对），多发会被判风控
     "Marvis-Protocol-Version": "1000",
     "X-Device-GUID": acct.guid ?? "",
     "Ual-Access-MarvisExt": ext,

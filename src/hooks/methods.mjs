@@ -26,7 +26,6 @@
 import { PROVIDER, LOGIN_TYPE } from "../context.mjs"
 import { authorizeUrl, parseCallback, deviceGuid, pastedInputOf, stateOf, extractCode } from "../marvis/login.mjs"
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../marvis/device.mjs"
-import { ensureQimei36Online } from "../marvis/qimei-online.mjs"
 import { openIsolatedLogin, findBrowser } from "../marvis/browser.mjs"
 import { resolveAccount } from "../account-name.mjs"
 import { importFromDesktop, desktopAvailable } from "../marvis/desktop.mjs"
@@ -178,13 +177,6 @@ function oauthLogin(loginType, label, instructions) {  return {
             const paramHint = /-109|RC_PARAMS_INVALID/.test(msg) ? PARAM_HINT : ""
             throw new Error(msg + paramHint + (intercepted ? "" : NOT_INTERCEPTED_HINT))
           }
-          // ⚠ 这台虚拟设备的 qimei36 在**登录时**注册一次（请求热路径只读缓存，不联网）：
-          //   上游按「guid + qimei36」这一对认设备，两者必须来自同一台设备。
-          try {
-            await ensureQimei36Online(String(acct.openid ?? ""), virtualGuid)
-          } catch {
-            /* 申请不到就让首次请求走官方 SDK / C 桥 */
-          }
           return authOf({ ...acct, guid: virtualGuid, loginType: acct.loginType ?? LOGIN_TYPE[loginType] ?? "1" })
         },
       }
@@ -242,12 +234,6 @@ function manualPasteLogin(loginType, label, instructions) {
           }
           try {
             const acct = await withProfile(await parseCallback(pasted, "", { loginType, guid }), loginType)
-            // ⚠ 同上：登录时把这台设备的 qimei36 注册好（热路径只读缓存）
-            try {
-              await ensureQimei36Online(String(acct.openid ?? ""), guid)
-            } catch {
-              /* 申请不到就让首次请求走官方 SDK / C 桥 */
-            }
             return authOf({ ...acct, guid, loginType: acct.loginType ?? LOGIN_TYPE[loginType] ?? "1" })
           } catch (err) {
             // 换取失败（网络/上游抖动/上游临时错误）：把 state→guid 放回去，允许同一条回调地址重试
