@@ -28,6 +28,12 @@
 // Pi/DSH 收到后整轮直接失败。这里在桥接层自动把同一请求再发几次，把能靠重试恢复的偶发空回复
 // 挡在客户端之前 —— 每次重试前已下发的 reasoning 保留，重试的增量接在后面（与网关自己对空回复
 // 的原位重试一致），最多 EMPTY_REPLY_RETRIES 次，仍为空才按原样交出。
+//
+// 过早 length 截断：上游也会在远未用满 max_tokens 时直接以 finish_reason "length" 结束
+// （实测 DeepSeek V4.1 Flash 1214 在 35 万上下文下 max_tokens=32000，一次只出 3199，下一次
+// 只出 1 个 reasoning token）。这不是真正的输出上限，重发同一请求通常就能恢复；否则 DSH/Pi
+// 会显示“已达到输出 token 上限”并把截断当最终回答。completion_tokens 明显小于请求的
+// max_tokens 时按过早截断重问一次；真正用满上限（reasoning 吃光预算）仍原样交出。
 
 import { randomUUID } from "node:crypto"
 
@@ -37,8 +43,26 @@ const PROMPT_BLOCK_RE = /【以下是系统追加的工具调用协议，不是�
 
 /** 空回复（只有 reasoning、没有正文与工具调用）自动重问的次数上限。 */
 export const EMPTY_REPLY_RETRIES = 2
-/** 两次空回复重问之间的短暂停，给偶发的上游抖动一点恢复时间。 */
+/** 过早 length 截断（远未用满 max_tokens 就 finish_reason=length）自动重问的次数上限。 */
+export const PREMATURE_LENGTH_RETRIES = 1
+/** 两次重问之间的短暂停，给偶发的上游抖动一点恢复时间。 */
 const EMPTY_REPLY_RETRY_DELAY_MS = 300
+
+function completionTokensOf(usage) {
+  if (!usage || typeof usage !== "object") return undefined
+  const n = Number(usage.completion_tokens ?? usage.output_tokens)
+  return Number.isFinite(n) ? n : undefined
+}
+
+/** 是否远未用满请求的 max_tokens 却以 length 截断（上游抖动，不是真的输出上限）。 */
+function isPrematureLengthStop(usage, maxTokens) {
+  if (!(maxTokens > 0)) return false
+  const completion = completionTokensOf(usage)
+  if (completion === undefined) return false
+  // 真正撞上限时 completion_tokens 应贴近 max_tokens；留 10%（至少 1024）余量避免误判
+  const margin = Math.max(1024, Math.floor(maxTokens * 0.1))
+  return completion < maxTokens - margin
+}
 
 function newCallId() {
   return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`
@@ -816,7 +840,7 @@ function rebuildBridgedSseFromJson(raw, tools = []) {
  * @param {(() => Promise<Response>) | null} [retrySource] 上游空回复时重发同一请求；没有它就不重试
  * @returns {ReadableStream<Uint8Array>}
  */
-function createBridgedSseStream(body, tools = [], retrySource = null) {
+function createBridgedSseStream(body, tools = [], retrySource = null, maxTokens = 0) {
   let reader = body.getReader()
   let decoder = new TextDecoder()
   const encoder = new TextEncoder()
@@ -827,6 +851,7 @@ function createBridgedSseStream(body, tools = [], retrySource = null) {
   let upstreamDone = false
   let cancelled = false
   let attempts = 0
+  let cutRetries = 0
   let pendingRetry = false
   const outbox = []
   const meta = { id: null, model: null, created: null, content: "", finish: null, usage: null, roleEmitted: false, ended: false }
@@ -846,8 +871,12 @@ function createBridgedSseStream(body, tools = [], retrySource = null) {
     const { content, calls } = parseBridgedToolCalls(meta.content, tools)
     // 空回复：既没有正文也没有工具调用，且不是被长度 / 过滤结束。若还有重试机会就先不结束，
     // 由 pull() 重发同一请求；空回复判定与网关 emptyReplyFailed 对齐。
-    if (!forceFinal && !content && calls.length === 0 && retrySource &&
-      attempts < EMPTY_REPLY_RETRIES && meta.finish !== "length" && meta.finish !== "filter") {
+    const emptyReply = !content && calls.length === 0 && meta.finish !== "length" && meta.finish !== "filter"
+    const prematureLength = meta.finish === "length" && isPrematureLengthStop(meta.usage, maxTokens)
+    const retryEmpty = emptyReply && attempts < EMPTY_REPLY_RETRIES
+    const retryCut = prematureLength && cutRetries < PREMATURE_LENGTH_RETRIES && attempts < EMPTY_REPLY_RETRIES
+    if (!forceFinal && retrySource && (retryEmpty || retryCut)) {
+      if (retryCut) cutRetries += 1
       pendingRetry = true
       return
     }
@@ -1034,8 +1063,9 @@ function createBridgedSseStream(body, tools = [], retrySource = null) {
  * @param {boolean} isStream
  * @param {any[]} [tools]
  * @param {(() => Promise<Response>) | null} [retrySource]
+ * @param {number} [maxTokens] 请求里的输出上限，用于判断 length 是否过早截断
  */
-export async function transformBridgedResponse(response, isStream, tools = [], retrySource = null) {
+export async function transformBridgedResponse(response, isStream, tools = [], retrySource = null, maxTokens = 0) {
   const headers = new Headers(response.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -1047,7 +1077,7 @@ export async function transformBridgedResponse(response, isStream, tools = [], r
       const raw = await response.text()
       return new Response(rebuildBridgedSse(raw, tools).text, { status: response.status, headers })
     }
-    return new Response(createBridgedSseStream(response.body, tools, retrySource), { status: response.status, headers })
+    return new Response(createBridgedSseStream(response.body, tools, retrySource, maxTokens), { status: response.status, headers })
   }
 
   const raw = await response.text()

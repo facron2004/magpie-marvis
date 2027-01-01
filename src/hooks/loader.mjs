@@ -489,7 +489,8 @@ export function loaderHook(input, options = {}) {
           // 上游偶发只回 reasoning、没有正文/工具调用的空回复（如 DeepSeek V4.1 Flash 1214 在长会话里）：
           // 桥接层会用同一个 body 重新出网（callUpstream 每次重新签 uskey），不把可恢复的空回复抛给客户端。
           if (bridgeTools) {
-            return await transformBridgedResponse(response, requestJson?.stream === true, bridgeTools, () => callUpstream(body))
+            const askedMax = Number(requestJson?.max_tokens ?? requestJson?.max_completion_tokens ?? requestJson?.max_output_tokens ?? 0) || 0
+            return await transformBridgedResponse(response, requestJson?.stream === true, bridgeTools, () => callUpstream(body), askedMax)
           }
           return normalizeStreaming(response)
         }

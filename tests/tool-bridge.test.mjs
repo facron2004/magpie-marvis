@@ -14,6 +14,7 @@ import {
   buildToolBridgePrompt,
   transformBridgedResponse,
   EMPTY_REPLY_RETRIES,
+  PREMATURE_LENGTH_RETRIES,
 } from "../src/marvis/tool-bridge.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
 
@@ -401,6 +402,21 @@ const emptyReplySse = (reasoning = "先想一下") => [
   "data: [DONE]\n\n",
 ].join("")
 
+const prematureLengthSse = ({ content = "", reasoning = "The", completion = 1 } = {}) => [
+  sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: reasoning }, finish_reason: null }] }),
+  ...(content
+    ? [sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { content }, finish_reason: null }] })]
+    : []),
+  sse({
+    id: "x",
+    model: "m",
+    created: 1,
+    choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+    usage: { prompt_tokens: 350000, completion_tokens: completion, completion_tokens_details: { reasoning_tokens: completion } },
+  }),
+  "data: [DONE]\n\n",
+].join("")
+
 const answerSse = (content = "完成了") => [
   sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "再想一下" }, finish_reason: null }] }),
   sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { content }, finish_reason: null }] }),
@@ -504,6 +520,103 @@ test("loader 端到端：上游回 reasoning-only 空回复时用同一请求重
     assert.equal(res.status, 200)
     const text = await res.text()
     assert.equal(fetchCalls, 2, "一次空回复 + 一次重问")
+    assert.match(text, /"content":"重试成功"/)
+    assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
+  } finally {
+    globalThis.fetch = real
+  }
+})
+
+
+test("过早 length 截断重试：只出 1 个 reasoning token 就以 length 结束，自动重问并返回正文", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(prematureLengthSse({ completion: 1 })),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(answerSse())
+    },
+    32000,
+  )
+  const text = await res.text()
+  const values = sseValues(text)
+  assert.equal(retries, 1, "过早 length 应触发一次重问")
+  assert.match(text, /"reasoning_content":"The"/, "第一次的 reasoning 保留")
+  const contentChunk = values.find((v) => typeof v.choices?.[0]?.delta?.content === "string")
+  assert.equal(contentChunk.choices[0].delta.content, "完成了")
+  const finals = values.filter((v) => v.choices?.[0]?.finish_reason)
+  assert.equal(finals.length, 1, "过早 length 那次不能提前发 finish_reason")
+  assert.equal(finals[0].choices[0].finish_reason, "stop")
+  assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
+})
+
+test("过早 length 截断重试：有正文但 completion 远小于 max_tokens 时丢弃截断正文并重问", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(prematureLengthSse({ content: "我先跑一下", reasoning: "思考", completion: 3199 })),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(answerSse("完整回答"))
+    },
+    32000,
+  )
+  const text = await res.text()
+  const values = sseValues(text)
+  assert.equal(retries, PREMATURE_LENGTH_RETRIES)
+  const contentChunk = values.find((v) => typeof v.choices?.[0]?.delta?.content === "string")
+  assert.equal(contentChunk.choices[0].delta.content, "完整回答")
+  assert.ok(!text.includes("我先跑一下"), "截断那次的正文不应下发给客户端")
+  const finals = values.filter((v) => v.choices?.[0]?.finish_reason)
+  assert.equal(finals.length, 1)
+  assert.equal(finals[0].choices[0].finish_reason, "stop")
+})
+
+test("真正用满 max_tokens 的 length 截断不重问", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(prematureLengthSse({ reasoning: "想了很久", completion: 32000 })),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(answerSse("不该出现"))
+    },
+    32000,
+  )
+  const text = await res.text()
+  const values = sseValues(text)
+  assert.equal(retries, 0, "completion 贴近 max_tokens 时是真正的输出上限，不重问")
+  const finals = values.filter((v) => v.choices?.[0]?.finish_reason)
+  assert.equal(finals.length, 1)
+  assert.equal(finals[0].choices[0].finish_reason, "length")
+  assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
+})
+
+test("loader 端到端：上游过早 length 截断时用同一请求重问并返回正常正文", async () => {
+  const real = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    return sseBody(fetchCalls === 1 ? prematureLengthSse({ completion: 1 }) : answerSse("重试成功"))
+  }
+  try {
+    const loader = await loaderHook({}, {})(async () => ({
+      access: "mv_test_offline_only",
+      uid: "0123456789abcdef0123456789abcdef",
+      metadata: { openid: "fedcba9876543210fedcba9876543210", guid: "0".repeat(32), loginType: "1" },
+    }))
+    const res = await loader.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", stream: true, max_completion_tokens: 32000, tools: [TOOL], messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(res.status, 200)
+    const text = await res.text()
+    assert.equal(fetchCalls, 2, "一次过早 length + 一次重问")
     assert.match(text, /"content":"重试成功"/)
     assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
   } finally {
