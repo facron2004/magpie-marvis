@@ -1,4 +1,4 @@
-﻿// ① config —— 声明 provider 与静态模型表
+// ① config —— 声明 provider 与静态模型表
 //
 // ⚠ `config.models` 必须有内容：它是**没人登录时**模型列表的唯一来源，
 //   空了就是「插件装上了但显示 0 models」。
@@ -18,7 +18,7 @@
 //     → 归一成真实显示名，`apiId` 保留上游槽位名
 //   · 默认表外的手工 / 旧槽位（`app-auto` / `file-auto` / `computer-auto` / `browser-auto` …）
 //     → **原样保留**，键 / id / name 都不改写成别的模型
-//   · 只有 `isUnavailableModel` 明确判为不可用的条目（0.2.60：kimi-k2.5 + 3 个 400 旧槽位等）被删除
+//   · 只有 `isUnavailableModel` 明确判为不可用的条目（当前只有 `kimi-k2.5`）被删除
 //
 // 边界一句话：**不可用 denylist + 其余保留**。默认表（TABLE）是**对外展示目录**，
 // 不是上游可用性的全集 —— 旧真实槽位不在目录里，但上游仍返回 200，删掉就是误伤用户配置。
@@ -27,7 +27,7 @@ import {
   PROVIDER,
   PROVIDER_NAME,
   SDK,
-  upstreamSettings,
+  BASE_V1,
   staticModels,
   canonicalModelId,
   displayModelId,
@@ -216,24 +216,21 @@ export function configHook() {
   return async (cfg) => {
     cfg.provider ??= {}
     const existing = cfg.provider[PROVIDER]
-    const upstream = upstreamSettings()
-    const baseURL = upstream.baseURL
 
     if (!existing) {
       cfg.provider[PROVIDER] = {
         name: PROVIDER_NAME,
         npm: SDK,
-        api: baseURL,
+        api: BASE_V1,
         models: staticModels(),
       }
       return
     }
 
-    // 已有配置：一般只补缺；显式启用自定义上游时，api 必须跟随 env，避免目录/请求基址不一致
+    // 已有配置：只补缺，用户改过的优先
     existing.name ??= PROVIDER_NAME
     existing.npm ??= SDK
-    if (upstream.enabled) existing.api = baseURL
-    else existing.api ??= baseURL
+    existing.api ??= BASE_V1
     existing.models = mergeModels(staticModels(), existing.models)
   }
 }

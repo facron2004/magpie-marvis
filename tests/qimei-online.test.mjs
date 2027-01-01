@@ -65,9 +65,10 @@ test("MARVIS_QIMEI36_MODE=openid：qimei36() 优先用该 openid 的在线虚拟
 })
 
 test("uskeyOf 用在线 qimei36 出票：ticketSource=local，票长 504、qimei36() 返回在线值", async () => {
-  withCacheFile({ [OPENID]: { qimei36: Q36 } })
-  process.env.MARVIS_QIMEI36_MODE = "openid"
   const acct = { guid: "0123456789abcdef0123456789abcdef", openid: OPENID, loginType: "1" }
+  // ⚠ qimei36 按**设备 guid** 存（注册时上报的就是这个 guid，与请求头 Ual-Access-Guid 同源）
+  withCacheFile({ ["guid:" + acct.guid]: { qimei36: Q36 } })
+  process.env.MARVIS_QIMEI36_MODE = "openid"
   const busInfo =
     "marvisAgentTag=main&marvisConversationID=conv_a&marvisResponseID=resp_a&marvisScene=agent_chat&model=main-auto&nonce=n1&originOpenID=" +
     OPENID
@@ -76,7 +77,23 @@ test("uskeyOf 用在线 qimei36 出票：ticketSource=local，票长 504、qimei
     assert.equal(ticketSource(), "local")
     assert.equal(u.length, 504)
     assert.match(u, /^CsDVDCER/)
-    assert.equal(qimei36({ login_openid: OPENID }), Q36)
+    assert.equal(qimei36({ login_openid: OPENID, guid: acct.guid }), Q36)
+  } finally {
+    delete process.env.MARVIS_QIMEI36_MODE
+  }
+})
+
+test("设备自洽：qimei36 必须与请求头的 guid 配对，别拿别的设备的来出票", () => {
+  const acct = { guid: "0123456789abcdef0123456789abcdef", openid: OPENID, loginType: "1" }
+  // 缓存里只有**另一台设备**（另一个 guid）的 qimei36
+  withCacheFile({ ["guid:ffffffffffffffffffffffffffffffff"]: { qimei36: Q36 } })
+  process.env.MARVIS_QIMEI36_MODE = "openid"
+  try {
+    assert.equal(
+      qimei36({ login_openid: OPENID, guid: acct.guid }),
+      "",
+      "对不上的 qimei36 不能给（上游按 guid + qimei36 这一对认设备）",
+    )
   } finally {
     delete process.env.MARVIS_QIMEI36_MODE
   }

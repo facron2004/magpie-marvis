@@ -1,6 +1,3 @@
-// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
-// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
-process.env.MARVIS_QIMEI36_ONLINE = "0"
 // tests/manual-paste-login.test.mjs —— 「粘贴回调地址」登录路的形状锁
 //
 // 场景：magpie 跑在无显示的 NAS 容器里。插件的两条原路都不通 ——
@@ -16,14 +13,22 @@ process.env.MARVIS_QIMEI36_ONLINE = "0"
 //
 // 全部离线：fetch 换成假实现。跑法：node --test tests/manual-paste-login.test.mjs
 
-import test from "node:test"
+import test, { after } from "node:test"
 import assert from "node:assert/strict"
 
 import { methods } from "../src/hooks/methods.mjs"
 import { pastedInputOf } from "../src/marvis/login.mjs"
 
-// 微信授权页需要 appid；CI 里没有本机 native/wx-appid，用测试值即可（只拼 URL，不发请求）。
-process.env.MARVIS_WX_APP_ID ||= "wx-test-app"
+// 这些用例只锁授权页的形状，不需要真实的微信开放平台 appid。
+// CI 的 runner 上没有 native/wx-appid，给一个占位值，别让两个形状用例红。
+// ⚠ 这个占位值只在本文件内有效：跑完必须还原，
+//   否则同进程里后面的用例会读到它（bun test 同进程跑所有文件）。
+const prevWxAppId = process.env.MARVIS_WX_APP_ID
+process.env.MARVIS_WX_APP_ID ??= "wx-ci-test-appid"
+after(() => {
+  if (prevWxAppId === undefined) delete process.env.MARVIS_WX_APP_ID
+  else process.env.MARVIS_WX_APP_ID = prevWxAppId
+})
 
 const CODE = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
 const OAUTH_PATH = "/marvis_client_login/marvis_oauth"

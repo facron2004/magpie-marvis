@@ -25,8 +25,17 @@ import { join } from "node:path"
 import { deviceGuid } from "./login.mjs"
 import { WX_TTL_MS, ttlFor } from "./expiry.mjs"
 
-/** 探查本机是否有 Marvis 客户端在跑 */
+/** 探查本机是否有可导入的 Marvis 客户端 */
 export async function desktopAvailable() {
+  // macOS：只要 Cookies 库在就行，不要求客户端在跑
+  if (process.platform === "darwin") {
+    try {
+      const { macDesktopAvailable } = await import("./desktop-mac.mjs")
+      return await macDesktopAvailable()
+    } catch {
+      return false
+    }
+  }
   try {
     return findPids().length > 0
   } catch {
@@ -44,7 +53,7 @@ export async function desktopAvailable() {
  */
 function findPids() {
   const pids = []
-  for (const name of ["Marvis.exe", "MarvisAgent.exe", "MarvisHost.exe", "MarvisSvr.exe"]) {
+  for (const name of ["Marvis.exe", "MarvisAgent.exe"]) {
     try {
       const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], {
         encoding: "utf8",
@@ -106,12 +115,13 @@ public class MarvisMemScan
         }
     }
 
-    // Scan committed readable regions for needle, append every hit region.
-    public static string Scan(int pid, string needle)
+    // Scan committed readable regions once; append a region if it contains any needle.
+    public static string Scan(int pid, string needlesCsv)
     {
         IntPtr h = OpenProcess(0x0410, false, pid);
         if (h == IntPtr.Zero) return string.Empty;
 
+        string[] needles = needlesCsv.Split(',');
         StringBuilder sb = new StringBuilder();
         long addr = 0;
         MBI mbi = new MBI();
@@ -127,7 +137,14 @@ public class MarvisMemScan
                 if (ReadProcessMemory(h, new IntPtr(addr), buf, (int)size, out read))
                 {
                     string s = Encoding.UTF8.GetString(buf, 0, (int)read);
-                    if (s.IndexOf(needle, StringComparison.Ordinal) >= 0) sb.Append(s);
+                    foreach (string nd in needles)
+                    {
+                        if (nd.Length > 0 && s.IndexOf(nd, StringComparison.Ordinal) >= 0)
+                        {
+                            sb.Append(s);
+                            break;
+                        }
+                    }
                 }
             }
             addr += size;
@@ -146,8 +163,7 @@ function ps1(pid) {
     // -Path implies the language from the extension; do NOT also pass -Language
     // (different parameter sets -> AmbiguousParameterSet).
     "Add-Type -Path (Join-Path $PSScriptRoot 'Scan.cs')",
-    `$text = [MarvisMemScan]::Scan(${pid}, 'accesstoken=')`,
-    `if ([string]::IsNullOrEmpty($text)) { $text = [MarvisMemScan]::Scan(${pid}, 'accessToken') }`,
+    `$text = [MarvisMemScan]::Scan(${pid}, 'accesstoken=,accessToken,login_openid,openid=,login_type,logintype=')`,
     "$b = [System.Text.Encoding]::UTF8.GetBytes($text)",
     "[Console]::Out.Write([Convert]::ToBase64String($b))",
     "",
@@ -163,8 +179,13 @@ function ps1(pid) {
  * 优先用 1（字段最全，带 logintype 和到期时刻）。
  */
 export async function importFromDesktop() {
+  // macOS 走 Cookies + Keychain，不读内存（见 desktop-mac.mjs）
+  if (process.platform === "darwin") {
+    const { importFromMacDesktop } = await import("./desktop-mac.mjs")
+    return importFromMacDesktop()
+  }
   if (process.platform !== "win32") {
-    throw new Error("「从本机导入」只支持 Windows。请改用 QQ / 微信 登录。")
+    throw new Error("「从本机导入」只支持 Windows 与 macOS。请改用 QQ / 微信 登录。")
   }
   const pids = findPids()
   if (!pids.length) {
@@ -176,10 +197,6 @@ export async function importFromDesktop() {
     writeFileSync(join(dir, "Scan.cs"), CS, "utf8")
 
     let lastErr = ""
-    /** @type {Map<string, number>} */
-    const counts = new Map()
-    /** @type {Map<string, any>} */
-    const found = new Map()
     for (const pid of pids) {
       writeFileSync(join(dir, "run.ps1"), ps1(pid), "utf8")
       let b64 = ""
@@ -194,16 +211,9 @@ export async function importFromDesktop() {
         continue
       }
       const text = b64 ? Buffer.from(b64, "base64").toString("utf8") : ""
-      for (const [id, n] of openidCounts(text)) counts.set(id, (counts.get(id) ?? 0) + n)
       const acct = parseLoginState(text)
-      if (acct && !found.has(acct.openid)) found.set(acct.openid, acct)
+      if (acct) return acct
     }
-
-    // 换账号后旧登录态不会马上从内存里消失 —— 取出现次数多的那个（当前在用的）。
-    const best = [...found.values()].sort(
-      (x, y) => (counts.get(y.openid) ?? 0) - (counts.get(x.openid) ?? 0),
-    )[0]
-    if (best) return best
 
     throw new Error(
       "读到了 Marvis 进程，但里面没有登录态。请在 Marvis 客户端里登录一次再试，或改用 QQ / 微信 登录。" +
@@ -218,25 +228,6 @@ export async function importFromDesktop() {
   }
 }
 
-/** 一段连续的 `k=v; k=v` 串 —— 客户端内存里的 cookie 串，字段顺序不固定。 */
-const COOKIE_RUN = /(?:[A-Za-z_][\w.-]*=[^;\s]*\s*;\s*)+(?:[A-Za-z_][\w.-]*=[^;\s]*)?/g
-
-/** 文本里各 openid 的出现次数 —— 换账号后旧登录态不会马上从内存里消失，当前在用的那个占多数。 */
-function openidCounts(text) {
-  const counts = new Map()
-  for (const m of text.matchAll(/openid=([0-9A-Fa-f]{16,64})/g)) {
-    counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
-  }
-  return counts
-}
-
-/** 出现次数从多到少的 openid。 */
-function rankedOpenids(text) {
-  return [...openidCounts(text)]
-    .sort((a, b) => b[1] - a[1])
-    .map(([id]) => id)
-}
-
 /**
  * 从内存文本里抠登录态。
  * @param {string} text
@@ -246,47 +237,30 @@ export function parseLoginState(text) {
   const guid = deviceGuid()
 
   // 形态 1：cookie 串
-  // ⚠ 字段顺序不固定（2026-12-17 实测：客户端把 accesstoken 排在 openid **前面**，
-  //   中间还夹着 marvis_id），所以按 key 取值；每个 accesstoken 只配离它最近的 openid，
-  //   否则相邻的另一个账号的 cookie 会拼成谁的 token 都不认识的四不像。
   // ⚠ guid 优先从**同一段内存**里取 —— 服务端按 (openid, guid, token) 三元组校验，
   //   注册表里的值理论上一致，但内存里的这份才是这个 token 真正绑定的那个。
-  for (const openid of rankedOpenids(text)) {
-    for (const run of text.matchAll(COOKIE_RUN)) {
-      if (!run[0].includes(`openid=${openid}`)) continue
-      const pairs = [...run[0].matchAll(/([A-Za-z_][\w.-]*)=([^;\s]*)/g)].map((p) => [p[1], p[2]])
-      const near = (from, key) => {
-        let hit = -1
-        for (let i = 0; i < pairs.length; i++) {
-          if (pairs[i][0] === key && (hit < 0 || Math.abs(i - from) < Math.abs(hit - from))) hit = i
-        }
-        return hit < 0 ? undefined : pairs[hit][1]
-      }
-      for (let i = 0; i < pairs.length; i++) {
-        if (pairs[i][0] !== "accesstoken" || near(i, "openid") !== openid) continue
-        const isWx = /^WX/i.test(near(i, "logintype") ?? "")
-        const expire = near(i, "access_token_expire_time") ?? near(i, "token_expire_time")
-        const memGuid = near(i, "guid")
-        return {
-          openid,
-          accessToken: pairs[i][1],
-          refreshToken: near(i, "refreshtoken") || undefined,
-          loginType: isWx ? "2" : "1",
-          guid: memGuid && /^[0-9a-fA-F]{32}$/.test(memGuid) ? memGuid.toLowerCase() : guid,
-          // cookie 里带 logintype，拿不到真实 expires_in 时按登录方式兜底
-          // （微信只有 2 小时，共用 30 天会让微信账号 2 小时后 401）
-          expiresAt:
-            expire && /^\d{10}$/.test(expire)
-              ? Number(expire) * 1000
-              : Date.now() + ttlFor(isWx ? "2" : "1"),
-        }
-      }
+  const cookie = /openid=([0-9A-Fa-f]{16,64});\s*accesstoken=([^;\s]+);\s*(?:refreshtoken=([^;\s]+);\s*)?(?:logintype=([A-Za-z]+))?/
+  let m = cookie.exec(text)
+  if (m) {
+    const expire = /access_token_expire_time=(\d{10})/.exec(text)
+    const memGuid = /\bguid=([0-9a-fA-F]{32})/.exec(text)
+    return {
+      openid: m[1],
+      accessToken: m[2],
+      refreshToken: m[3] || undefined,
+      loginType: /^WX/i.test(m[4] ?? "") ? "2" : "1",
+      guid: memGuid ? memGuid[1].toLowerCase() : guid,
+      // cookie 里带 logintype，拿不到真实 expires_in 时按登录方式兜底
+      // （微信只有 2 小时，共用 30 天会让微信账号 2 小时后 401）
+      expiresAt: expire
+        ? Number(expire[1]) * 1000
+        : Date.now() + ttlFor(/^WX/i.test(m[4] ?? "") ? "2" : "1"),
     }
   }
 
   // 形态 2：`"openid":"...","accessToken":"..."` 结构化串
   const json = /"openid"\s*:\s*"([0-9A-Fa-f]{16,64})"[\s\S]{0,600}?"accessToken"\s*:\s*"([^"]+)"/
-  let m = json.exec(text)
+  m = json.exec(text)
   if (m) {
     const rt = /"refreshToken"\s*:\s*"([^"]+)"/.exec(text)
     return {
@@ -300,6 +274,27 @@ export function parseLoginState(text) {
       // 形态 2 读不到 logintype —— 保守按最短 TTL（微信 2 小时），
       // 第一次续期就会用上游真实的 expires_in 修正
       expiresAt: Date.now() + WX_TTL_MS,
+    }
+  }
+  // 形态 3：Marvis 1.60.38.x —— `login_openid" <hex>" ... "accessToken":"mv_..."`。
+  //   新版客户端把 cookie 结构拆成 `key" value`（键后是引号+空格，没有冒号），
+  //   openid 键叫 `login_openid`。token 值本身仍是同一套 mv_ / 9E...。
+  const openid3 = /(?:login_)?openid[" \t]+[:"]?[ \t]*"?([0-9A-Fa-f]{16,64})/.exec(text)
+  const at3 = /(?:accessToken|accesstoken)[" \t]*[:=]?[ \t]*"?((?:mv_)?[A-Za-z0-9._-]{10,})/.exec(text)
+  if (openid3 && at3) {
+    const rt3 = /(?:refreshToken|refreshtoken)[" \t]*[:=]?[ \t]*"?([0-9A-Fa-f]{16,})/.exec(text)
+    const guid3 = /(?:guid|svid)[" \t]*[:=]?[ \t]*"?([0-9a-fA-F]{32})/.exec(text)
+    const lt3 = /(?:login_type|logintype)[" \t]*[:=]?[ \t]*"?((?:QC|WX|WXAPP))/i.exec(text)
+    // 只吃横向空白 + 必须有 :/=，否则 `"expireTime":` 没值时跨行吃到别处的数字
+    const exp3 = /(?:expireTime|access_token_expire_time)"?[ \t]*[:=][ \t]*"?(\d{10})/.exec(text)
+    const isWx = /^WX/i.test(lt3?.[1] ?? "")
+    return {
+      openid: openid3[1],
+      accessToken: at3[1],
+      refreshToken: rt3?.[1],
+      loginType: isWx ? "2" : "1",
+      guid: guid3 ? guid3[1].toLowerCase() : guid,
+      expiresAt: exp3 ? Number(exp3[1]) * 1000 : Date.now() + ttlFor(isWx ? "2" : "1"),
     }
   }
   return null

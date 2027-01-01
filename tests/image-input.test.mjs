@@ -1,8 +1,3 @@
-﻿// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
-// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
-process.env.MARVIS_QIMEI36_ONLINE = "0"
-// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
-process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // issue #8 回归锁：main-auto 能力声明 + 三种图片输入归一。
 // 全部离线；远程图片与 Marvis 网关都用 stub，不需要凭据。
 
@@ -30,7 +25,7 @@ const AUTH = Object.freeze({
 })
 
 test("main-auto 在 config 与 provider.models 两种形状里都声明可收图", () => {
-  const id = "auto"
+  const id = "deepseek-v4-1-flash-261017"
   const staticModel = staticModels()[id]
   assert.equal(staticModel.apiId, "main-auto")
   assert.equal(staticModel.attachment, true)
@@ -133,7 +128,7 @@ test("loader 将远程图片归一后再发聊天请求，并移除旧 content-l
   try {
     const loader = await loaderHook()(async () => AUTH)
     const originalBody = JSON.stringify({
-      model: "auto",
+      model: "deepseek-v4-1-flash-261017",
       stream: false,
       messages: [
         { role: "user", content: [{ type: "image_url", image_url: { url: PUBLIC_IP_URL } }] },
@@ -150,9 +145,7 @@ test("loader 将远程图片归一后再发聊天请求，并移除旧 content-l
     assert.equal(calls[1].url, CHAT_URL)
     const sent = JSON.parse(calls[1].init.body)
     assert.equal(sent.model, "main-auto")
-    assert.equal(sent.messages[0].role, "system", "出网前自动补官方 system 前缀")
-    const userMsg = sent.messages.find((m) => m.role === "user")
-    assert.equal(userMsg.content[0].image_url.url, DATA_URI)
+    assert.equal(sent.messages[0].content[0].image_url.url, DATA_URI)
     assert.equal(calls[1].init.headers["content-length"], undefined)
     assert.equal(calls[1].init.headers["Content-Length"], undefined)
   } finally {

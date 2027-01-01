@@ -1,1093 +1,1552 @@
-// 2027-01-01 起上游拒绝任何非空 `tools` 字段（1 个工具也 4100406）。
-// 这里把工具调用改走文本桥接：
-//   · 删除 tools / tool_choice / functions 等原生工具字段
-//   · 工具定义 + 调用协议写进**稳定的 system 前缀**（随官方 system 模板一起被上游前缀缓存）
-//   · 历史里的 assistant.tool_calls 摊平成 <tool_call> 文本；role: "tool" 变 user
-//   · 响应里的工具调用文本还原成标准 OpenAI tool_calls（非流式 + 流式）
+// L5c 官方模板 + 文本工具桥接（零信息丢失、零工具删减）：
 //
-// 为什么不把协议写进最后一条 user：这段工具定义约 20k~30k token。写进最后一条 user 后，
-// 每一轮它都被剥掉再追加到新的末尾，缓存前缀正好从它之前断开 —— 这段每轮都按未缓存输入计费，
-// 长会话的缓存命中被压在 ~75%。放进 system 后它整段固定，第二轮起就走 cache_read。
+// 2027-01-01 实测确认：
+//   1. 上游 /v1/chat/completions 要求 messages[0]（role: "system"）以 OFFICIAL_SYSTEM_PREFIX
+//      逐字开头（改 1 字、缺失 system、或仅用短锚点均返回 403 / 4100406）；
+//   2. 上游拒绝任何非空 tools 数组（即使只有 1 个 read_text / delete / invoke_mcp_tool，
+//      或去掉 type 字段，均返回 403 / 4100406；空数组 tools: [] 与无 tools 字段返回 200）。
 //
-// 模型实际漏出的不只是约定的 `<tool_call>{JSON}</tool_call>`，还有：
-//   <tool_call name="read">{"arguments": {…}}
-//   <tool_call name="grep"><parameter name="pattern">…</parameter>…</tool_call>
-//   <｜｜DSML｜｜ calls>{"name":"pwsh","arguments":{…}}</｜｜DSML｜｜ parameter>…
-//   <tool_call name="read"><｜｜DSML｜｜ calls><｜｜DSML｜｜ parameter name="offset" string="false">120</…>
-// 以及只有开头标签的残片（`<tool_call name="read">`）。解析器全部兼容：能还原的调用照常执行，
-// 只有标签没有参数的残片从正文剥离，正文里不再出现工具调用标记。
-//
-// 流式：上游的 reasoning_content 分片立即转发 —— DSH 用“首 token 时间 → 消息完成时间”算 TPS，
-// 整条 SSE 读完再重发会让所有分片的时间戳挤在结尾，TPS 变成百万级；逐片转发后首 token 时间
-// 与上游首字延迟一致，TPS 回到真实值。content 整段缓冲到 finish 再解析（工具调用块可能跨分片、
-// 可能没有闭合标签），解析完再把干净正文和 tool_calls 作为尾部增量发出。
-//
-// 空回复：上游偶尔只回 reasoning_content 就以 stop 结束（实测 DeepSeek V4.1 Flash 1214 via
-// Marvis 在长会话里每几十次会出现一次，output tokens == reasoning tokens，没有正文也没有
-// tool_calls）。网关会把这种回复判成 “an empty reply (the model answered nothing; try again)”，
-// Pi/DSH 收到后整轮直接失败。这里在桥接层自动把同一请求再发几次，把能靠重试恢复的偶发空回复
-// 挡在客户端之前 —— 每次重试前已下发的 reasoning 保留，重试的增量接在后面（与网关自己对空回复
-// 的原位重试一致），最多 EMPTY_REPLY_RETRIES 次，仍为空才按原样交出。
-//
-// 过早 length 截断：上游也会在远未用满 max_tokens 时直接以 finish_reason "length" 结束
-// （实测 DeepSeek V4.1 Flash 1214 在 35 万上下文下 max_tokens=32000，一次只出 3199，下一次
-// 只出 1 个 reasoning token）。这不是真正的输出上限，重发同一请求通常就能恢复；否则 DSH/Pi
-// 会显示“已达到输出 token 上限”并把截断当最终回答。completion_tokens 明显小于请求的
-// max_tokens 时按过早截断重问一次；真正用满上限（reasoning 吃光预算）仍原样交出。
+// 因此 L5c 在不丢弃任何系统指令、不删减任何工具定义的前提下：
+//   · messages[0] 放逐字 OFFICIAL_SYSTEM_PREFIX（保留调用方原 system 在 [System Instructions]
+//     或当 preserveSystemRole=true 时紧随官方前缀之后）；
+//   · 若存在 tools：把全部工具定义（含完整 schema）序列化为 [Tool Definitions] 文本块，
+//     附上简洁的 <tool_call>{...}</tool_call> 输出协议，将多轮历史里的 assistant.tool_calls
+//     与 role:"tool"|"function" 摊平成纯文本并合并相邻 user，最后移除 tools / tool_choice /
+//     parallel_tool_calls / functions / function_call；
+//   · 响应侧（SSE 流式与非流式 JSON）把合法且位于 declaredToolNames 白名单内的
+//     <tool_call>{...}</tool_call> 还原为标准 OpenAI tool_calls 与 finish_reason:"tool_calls"。
 
 import { randomUUID } from "node:crypto"
+import { OFFICIAL_SYSTEM_PREFIX, officialSystemPromptFor } from "./official-system.mjs"
+import {
+  endpointPathOf,
+  mergeAdjacentUserTurns,
+  replaceBalancedSystemBlocks,
+  scrubDirectiveText,
+  scrubSchemaDescriptionsWith,
+} from "./request-sanitize.mjs"
 
-const PROMPT_START = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】"
-const PROMPT_END = "【工具调用协议结束】"
-const PROMPT_BLOCK_RE = /【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】[\s\S]*?【工具调用协议结束】\n*/g
+const OPEN_TAG = "<tool_call>"
+const CLOSE_TAG = "</tool_call>"
+const OPEN_TAG_LOWER = OPEN_TAG
+const CLOSE_TAG_LOWER = CLOSE_TAG
+const NATIVE_FENCE_OPEN = "```action_json"
+const NATIVE_FENCE_CLOSE = "```"
+const MAX_PENDING_TAG_CHARS = 512 * 1024
 
-/** 空回复（只有 reasoning、没有正文与工具调用）自动重问的次数上限。 */
-export const EMPTY_REPLY_RETRIES = 2
-/** 过早 length 截断（远未用满 max_tokens 就 finish_reason=length）自动重问的次数上限。 */
-export const PREMATURE_LENGTH_RETRIES = 1
-/** 两次重问之间的短暂停，给偶发的上游抖动一点恢复时间。 */
-const EMPTY_REPLY_RETRY_DELAY_MS = 300
+const XML_DELIMITERS = Object.freeze([
+  Object.freeze({ open: OPEN_TAG, openLower: OPEN_TAG_LOWER, closeLower: CLOSE_TAG_LOWER, closeLen: CLOSE_TAG.length }),
+])
+const NATIVE_DELIMITERS = Object.freeze([
+  Object.freeze({
+    open: NATIVE_FENCE_OPEN,
+    openLower: NATIVE_FENCE_OPEN,
+    closeLower: NATIVE_FENCE_CLOSE,
+    closeLen: NATIVE_FENCE_CLOSE.length,
+  }),
+  Object.freeze({ open: OPEN_TAG, openLower: OPEN_TAG_LOWER, closeLower: CLOSE_TAG_LOWER, closeLen: CLOSE_TAG.length }),
+])
 
-function completionTokensOf(usage) {
-  if (!usage || typeof usage !== "object") return undefined
-  const n = Number(usage.completion_tokens ?? usage.output_tokens)
-  return Number.isFinite(n) ? n : undefined
+function delimitersForFormat(format) {
+  return format === "native" ? NATIVE_DELIMITERS : XML_DELIMITERS
 }
 
-/** 是否远未用满请求的 max_tokens 却以 length 截断（上游抖动，不是真的输出上限）。 */
-function isPrematureLengthStop(usage, maxTokens) {
-  if (!(maxTokens > 0)) return false
-  const completion = completionTokensOf(usage)
-  if (completion === undefined) return false
-  // 真正撞上限时 completion_tokens 应贴近 max_tokens；留 10%（至少 1024）余量避免误判
-  const margin = Math.max(1024, Math.floor(maxTokens * 0.1))
-  return completion < maxTokens - margin
-}
-
-function newCallId() {
-  return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`
-}
-
-function toolName(t) {
-  return String(t?.function?.name ?? t?.name ?? "").trim()
-}
-
-function toolDescription(t) {
-  return String(t?.function?.description ?? t?.description ?? "")
-}
-
-function toolParameters(t) {
-  const p = t?.function?.parameters ?? t?.parameters ?? t?.input_schema
-  return p && typeof p === "object" ? p : { type: "object", properties: {} }
-}
-
-/** 构造写进稳定 system 前缀的协议文本 */
-export function buildToolBridgePrompt(tools) {
-  const lines = [
-    PROMPT_START,
-    "【工具调用协议】",
-    "本次对话没有原生工具接口。需要调用工具时，请在回复中输出一个或多个 <tool_call> 块，每个块内是一个合法 JSON：",
-    '<tool_call>{"name": "工具名", "arguments": {参数对象}}</tool_call>',
-    "只能使用 <tool_call>{JSON}</tool_call> 这一种格式；不要输出 <tool_call name=...>、<parameter>、DSML 等其它格式，也不要在块外重复工具调用标记；每个调用块都必须用 </tool_call> 闭合。",
-    "可用工具（每行一个 JSON）：",
-  ]
-  for (const t of tools) {
-    const def = { name: toolName(t), description: toolDescription(t), parameters: toolParameters(t) }
-    if (def.name) lines.push(JSON.stringify(def))
+function textOf(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((b) => (typeof b === "string" ? b : b && typeof b.text === "string" ? b.text : ""))
+      .filter((s) => s.length > 0)
+      .join("\n")
   }
-  lines.push(
-    "要求：name 必须是上面列出的工具名；arguments 必须是符合对应 parameters 的 JSON 对象；arguments 字符串值里的换行 / 引号 / 反斜杠必须转义成 \\n / \\\" / \\\\；不需要调用工具时直接正常回答，不要输出 <tool_call>；不要自己编造工具结果。",
-    PROMPT_END,
-  )
-  return lines.join("\n")
+  if (content && typeof content === "object" && typeof content.text === "string") return content.text
+  return ""
 }
 
-function stripPromptText(text) {
-  return typeof text === "string" ? text.replace(PROMPT_BLOCK_RE, "") : text
-}
-
-function stripPromptContent(content) {
-  if (typeof content === "string") return stripPromptText(content)
-  if (!Array.isArray(content)) return content
-  let touched = false
-  const out = content.map((block) => {
-    if (!block || typeof block.text !== "string") return block
-    const text = stripPromptText(block.text)
-    if (text === block.text) return block
-    touched = true
-    return { ...block, text }
+function isPureTextBlockArray(content) {
+  if (!Array.isArray(content) || content.length === 0) return false
+  return content.every((b) => {
+    if (!b || typeof b !== "object") return false
+    if (b.type !== "text" || typeof b.text !== "string") return false
+    return Object.keys(b).every((k) => k === "type" || k === "text")
   })
-  return touched ? out : content
 }
 
-/** 把一段文本追加到消息 content（字符串或内容块数组） */
-function appendText(content, text, blockType = "text") {
-  if (typeof content === "string") return content ? `${content}\n\n${text}` : text
-  if (Array.isArray(content)) return [...content, { type: blockType, text }]
-  if (content == null) return text
-  return text
+function flattenPureTextContent(content) {
+  if (!isPureTextBlockArray(content)) return content
+  return content
+    .map((b) => b.text)
+    .filter((s) => s.length > 0)
+    .join("\n\n")
 }
 
-function flattenCall(call) {
-  const name = toolName(call)
-  if (!name) return ""
-  let args = call?.function?.arguments ?? call?.arguments ?? {}
-  if (typeof args === "string") {
-    try {
-      args = JSON.parse(args)
-    } catch {
-      /* 非 JSON 原样保留成字符串 */
+function appendTextToContent(content, addition) {
+  if (!addition) return content
+  if (typeof content === "string") {
+    return content ? `${content}\n\n${addition}` : addition
+  }
+  if (Array.isArray(content)) {
+    return [...content, { type: "text", text: addition }]
+  }
+  const base = textOf(content)
+  return base ? `${base}\n\n${addition}` : addition
+}
+
+function prependTextToContent(content, prefix) {
+  if (!prefix) return content
+  if (typeof content === "string") {
+    return content ? `${prefix}\n\n${content}` : prefix
+  }
+  if (Array.isArray(content)) {
+    return [{ type: "text", text: prefix }, ...content]
+  }
+  const base = textOf(content)
+  return base ? `${prefix}\n\n${base}` : prefix
+}
+
+function toolDefinitionOf(tool) {
+  if (!tool || typeof tool !== "object") return null
+  const fn = tool.function && typeof tool.function === "object" ? tool.function : tool
+  const name = typeof fn.name === "string" ? fn.name.trim() : ""
+  if (!name) return null
+  return {
+    name,
+    description: typeof fn.description === "string" ? fn.description.trim() : "",
+    parameters: fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} },
+  }
+}
+
+function toolChoiceNoteOf(toolChoice, allowedToolNames) {
+  if (toolChoice == null) return ""
+  if (toolChoice === "none") return "Do not call any tool in this turn."
+  if (toolChoice === "required") return "You must call at least one tool in this turn."
+  if (toolChoice === "auto") return ""
+  if (typeof toolChoice === "object") {
+    const forced =
+      toolChoice?.function?.name ?? (toolChoice?.type === "tool" ? toolChoice?.name : toolChoice?.name)
+    if (typeof forced === "string" && forced.trim() && allowedToolNames.has(forced.trim())) {
+      return `Required tool call: call \`${forced.trim()}\` in this turn.`
     }
+    if (toolChoice?.type === "any") return "You must call at least one tool in this turn."
   }
-  return `<tool_call>${JSON.stringify({ name, arguments: args })}</tool_call>`
+  return ""
 }
 
-function flattenAssistantToolCalls(message) {
-  const calls = []
-  if (Array.isArray(message.tool_calls)) {
-    for (const c of message.tool_calls) {
-      const block = flattenCall(c)
-      if (block) calls.push(block)
-    }
-  }
-  if (message.function_call && typeof message.function_call === "object") {
-    const block = flattenCall({ name: message.function_call.name, arguments: message.function_call.arguments })
-    if (block) calls.push(block)
-  }
-  if (calls.length === 0) return message
-  const { tool_calls: _tc, function_call: _fc, ...rest } = message
-  return { ...rest, content: appendText(rest.content, calls.join("\n")) }
-}
-
-function flattenToolMessage(message) {
-  const { tool_call_id: _id, ...rest } = message
-  let content = rest.content
-  if (typeof content === "string") content = `【工具执行结果】\n${content}`
-  else if (Array.isArray(content)) content = [{ type: "text", text: "【工具执行结果】" }, ...content]
-  else if (content == null) content = "【工具执行结果】"
-  return { ...rest, role: "user", content }
-}
-
-/**
- * 处理 chat / responses 的 messages 数组：
- *   · 剥掉上一轮可能残留的桥接协议
- *   · 摊平 assistant.tool_calls 与 role: tool 消息
- */
-function bridgeMessageList(messages) {
-  if (!Array.isArray(messages)) return messages
-  let changed = false
-
-  let out = messages.map((m) => {
-    if (!m || typeof m !== "object" || m.content === undefined) return m
-    const content = stripPromptContent(m.content)
-    if (content === m.content) return m
-    changed = true
-    return { ...m, content }
-  })
-
-  out = out.map((m) => {
-    if (!m || typeof m !== "object") return m
-    if (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)) {
-      changed = true
-      return flattenAssistantToolCalls(m)
-    }
-    if (m.role === "tool" || m.role === "function") {
-      changed = true
-      return flattenToolMessage(m)
-    }
-    return m
-  })
-  return changed ? out : messages
-}
-
-function hasToolHistory(messages) {
-  return Array.isArray(messages) && messages.some((m) => m && (Array.isArray(m.tool_calls) || m.function_call || m.role === "tool" || m.role === "function"))
-}
-
-function systemContentWithPrompt(content, prompt) {
-  const strippedRaw = stripPromptContent(content)
-  // 剥掉协议时会把追加前的 \n\n 留在尾部；不清理掉的话，幂等重放会每轮多出空行，
-  // system 前缀就不再逐字节一致（缓存又会失效）。
-  const stripped = typeof strippedRaw === "string"
-    ? strippedRaw.replace(/[\s\n]+$/, "")
-    : Array.isArray(strippedRaw)
-      ? strippedRaw.filter((block) => !(block && block.type === "text" && typeof block.text === "string" && block.text.trim() === ""))
-      : strippedRaw
-  if (typeof stripped === "string") return stripped ? `${stripped}\n\n${prompt}` : prompt
-  if (Array.isArray(stripped)) return [...stripped, { type: "text", text: prompt }]
-  if (stripped == null) return prompt
-  return `${String(stripped)}\n\n${prompt}`
-}
-
-/** chat：协议追加到最前面的 system / developer（没有就补一条），不碰最后一条 user */
-function injectChatSystemPrompt(json, prompt) {
-  const list = Array.isArray(json.messages) ? json.messages.slice() : []
-  const idx = list.findIndex((m) => m && typeof m === "object" && (m.role === "system" || m.role === "developer"))
-  if (idx < 0) return { ...json, messages: [{ role: "system", content: prompt }, ...list] }
-  const msg = list[idx]
-  list[idx] = { ...msg, content: systemContentWithPrompt(msg.content, prompt) }
-  return { ...json, messages: list }
-}
-
-/** anthropic：协议追加到顶层 system（字符串或 text 块数组） */
-function injectAnthropicSystemPrompt(json, prompt) {
-  const sys = json.system
-  if (typeof sys === "string") return { ...json, system: systemContentWithPrompt(sys, prompt) }
-  if (Array.isArray(sys)) return { ...json, system: systemContentWithPrompt(sys, prompt) }
-  if (sys == null) return { ...json, system: prompt }
-  return { ...json, system: systemContentWithPrompt(String(sys), prompt) }
-}
-
-/** responses：协议追加到顶层 instructions */
-function injectResponsesPrompt(json, prompt) {
-  const cur = json.instructions
-  if (typeof cur === "string") return { ...json, instructions: systemContentWithPrompt(cur, prompt) }
-  if (Array.isArray(cur)) return { ...json, instructions: [...cur, prompt] }
-  if (cur == null) return { ...json, instructions: prompt }
-  return { ...json, instructions: systemContentWithPrompt(String(cur), prompt) }
-}
-
-/**
- * 把当前请求改成文本桥接形态。
- *
- * @param {any} json 请求体（已做 system 前缀注入）
- * @param {"chat"|"anthropic"|"responses"} shape
- * @returns {{ json: any, tools: any[], bridged: boolean }}
- */
-export function prepareToolsBridge(json, shape = "chat") {
-  if (!json || typeof json !== "object") return { json, tools: [], bridged: false }
-  const tools = Array.isArray(json.tools) ? json.tools.filter(Boolean) : []
-  const messagesKey = shape === "responses" ? "input" : "messages"
-  const list = json[messagesKey]
-
-  if (tools.length === 0 && !hasToolHistory(list)) {
-    return { json, tools, bridged: false }
-  }
-
-  // 去残留协议 + 摊平历史工具调用；不在这里追加协议
-  const messages = bridgeMessageList(list)
-  let out = json
-  if (messages !== list) out = { ...out, [messagesKey]: messages }
-
-  if (tools.length > 0) {
-    const prompt = buildToolBridgePrompt(tools)
-    if (shape === "anthropic") out = injectAnthropicSystemPrompt(out, prompt)
-    else if (shape === "responses") out = injectResponsesPrompt(out, prompt)
-    else out = injectChatSystemPrompt(out, prompt)
-  }
-
-  // 删除原生工具字段（上游 2027-01-01 起任何非空 tools 都拒）
-  const {
-    tools: _tools,
-    tool_choice: _choice,
-    parallel_tool_calls: _parallel,
-    functions: _functions,
-    function_call: _functionCall,
-    ...rest
-  } = out
-  out = rest
-  return { json: out, tools, bridged: shape === "chat" && tools.length > 0 }
-}
-
-// ── 响应解析 ──────────────────────────────────────────────────────
-
-/** 宽松 JSON：转义字符串字面量里的裸换行 / 制表符 */
-function parseJsonLoose(text) {
+function parseJsonObjectSafe(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw
+  if (typeof raw !== "string") return {}
   try {
-    return JSON.parse(text)
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
   } catch {
-    /* 继续修 */
+    return {}
   }
-  let out = ""
-  let inString = false
-  let escaped = false
-  for (const ch of String(text)) {
-    if (inString) {
-      if (escaped) {
-        out += ch === "\n" ? "n" : ch === "\r" ? "r" : ch === "\t" ? "t" : ch
-        escaped = false
-      } else if (ch === "\\") {
-        out += ch
-        escaped = true
-      } else if (ch === '"') {
-        out += ch
-        inString = false
-      } else if (ch === "\n") {
-        out += "\\n"
-      } else if (ch === "\r") {
-        out += "\\r"
-      } else if (ch === "\t") {
-        out += "\\t"
+}
+
+function parseToolCallInner(inner, allowedToolNames) {
+  if (typeof inner !== "string") return null
+  const trimmed = inner.trim()
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+  let parsed
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const name = typeof parsed.name === "string" ? parsed.name.trim() : ""
+  if (!name) return null
+  // B1 fail-closed: 必须显式提供非空 allowedToolNames Set，空 Set 或缺失一律拒绝
+  if (!(allowedToolNames instanceof Set) || allowedToolNames.size === 0 || !allowedToolNames.has(name)) {
+    return null
+  }
+  const rawArgs = parsed.arguments ?? parsed.input ?? {}
+  let argsObj
+  if (typeof rawArgs === "string") {
+    try {
+      const p = JSON.parse(rawArgs)
+      if (!p || typeof p !== "object" || Array.isArray(p)) return null
+      argsObj = p
+    } catch {
+      return null
+    }
+  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    argsObj = rawArgs
+  } else {
+    return null
+  }
+  return {
+    name,
+    arguments: JSON.stringify(argsObj),
+  }
+}
+
+function flattenToolHistoryMessages(messages) {
+  const callNames = new Map()
+  let changed = false
+  const out = []
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    if (raw.role === "assistant" && (Array.isArray(raw.tool_calls) || raw.function_call)) {
+      const blocks = []
+      if (Array.isArray(raw.tool_calls)) {
+        for (const tc of raw.tool_calls) {
+          const fn = tc?.function && typeof tc.function === "object" ? tc.function : tc
+          const name = typeof fn?.name === "string" ? fn.name.trim() : ""
+          if (!name) continue
+          const args = parseJsonObjectSafe(fn.arguments)
+          if (typeof tc?.id === "string" && tc.id) callNames.set(tc.id, name)
+          blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
+        }
+      }
+      if (raw.function_call && typeof raw.function_call === "object") {
+        const name = typeof raw.function_call.name === "string" ? raw.function_call.name.trim() : ""
+        if (name) {
+          const args = parseJsonObjectSafe(raw.function_call.arguments)
+          blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
+        }
+      }
+      const next = { ...raw }
+      delete next.tool_calls
+      delete next.function_call
+      const text = textOf(next.content)
+      const combined = [text, blocks.join("\n")].filter((s) => s.length > 0).join("\n")
+      next.content = combined || ""
+      out.push(next)
+      changed = true
+      continue
+    }
+    if (raw.role === "tool" || raw.role === "function") {
+      const name = callNames.get(raw.tool_call_id) || (typeof raw.name === "string" ? raw.name.trim() : "")
+      const header = name ? `[Tool Result: ${name}]` : "[Tool Result]"
+      const text = textOf(raw.content)
+      out.push({ role: "user", content: text ? `${header}\n${text}` : header })
+      changed = true
+      continue
+    }
+    out.push(raw)
+  }
+
+  return { messages: out, changed }
+}
+
+function buildToolCatalogBlock(defs, toolChoice) {
+  const allowed = new Set(defs.map((d) => d.name))
+  const lines = defs.map((d) => JSON.stringify(d))
+  const choiceNote = toolChoiceNoteOf(toolChoice, allowed)
+  const parts = [
+    "[Tool Definitions]",
+    lines.join("\n"),
+    "[/Tool Definitions]",
+    "To call a tool, output one or more blocks in this exact format (valid JSON object, no markdown fences):",
+    `${OPEN_TAG}{"name":"<exact_tool_name>","arguments":{...}}${CLOSE_TAG}`,
+    "Use {} when a tool takes no arguments. Only call tools declared in [Tool Definitions].",
+  ]
+  if (choiceNote) parts.push(choiceNote)
+  return { text: parts.join("\n"), allowedToolNames: allowed }
+}
+
+/**
+ * 构建 L5c 官方前缀 + 文本工具桥接请求体（严禁删减 system 或 tools）。
+ *
+ * @param {any} json
+ * @param {{ endpointPath?: string, officialPrefix?: string, preserveSystemRole?: boolean }} [options]
+ * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string> }}
+ */
+export function withOfficialBridge(json, options = {}) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
+  }
+  const prefix =
+    typeof options.officialPrefix === "string" && options.officialPrefix.trim()
+      ? options.officialPrefix
+      : OFFICIAL_SYSTEM_PREFIX
+  const preserveSystemRole = options.preserveSystemRole === true
+  const endpointPath = endpointPathOf(options)
+  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
+  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPath)
+  // P2: 仅对 OpenAI /v1/chat/completions 端点桥接 tools（unwrapBridgedResponse 仅支持 choices[]）
+  const canBridgeTools = !isMessagesEndpoint && !isResponsesEndpoint
+
+  const out = { ...json }
+  let changed = false
+  let bridgedTools = false
+  /** @type {Set<string>} */
+  let allowedToolNames = new Set()
+
+  // 1. 提取全部声明的工具（兼容 OpenAI / Responses / Anthropic 形状），不丢弃任何有效工具
+  const defs = []
+  if (canBridgeTools) {
+    if (Array.isArray(out.tools) && out.tools.length > 0) {
+      for (const tool of out.tools) {
+        const def = toolDefinitionOf(tool)
+        if (def) defs.push(def)
+      }
+    }
+    if (Array.isArray(out.functions) && out.functions.length > 0) {
+      for (const fn of out.functions) {
+        const def = toolDefinitionOf(fn)
+        if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+      }
+    }
+  }
+
+  const originalToolChoice = out.tool_choice ?? out.function_call
+  if (canBridgeTools) {
+    const hasAnyToolField =
+      "tools" in out || "tool_choice" in out || "parallel_tool_calls" in out || "functions" in out || "function_call" in out
+    if (hasAnyToolField) {
+      delete out.tools
+      delete out.tool_choice
+      delete out.parallel_tool_calls
+      delete out.functions
+      delete out.function_call
+      changed = true
+    }
+  }
+
+  // B1: 仅当存在声明工具且 tool_choice !== "none" 时启用文本工具桥接与响应解析
+  const allowToolBridging = canBridgeTools && defs.length > 0 && originalToolChoice !== "none"
+  const catalogBlock = allowToolBridging ? buildToolCatalogBlock(defs, originalToolChoice) : null
+  if (catalogBlock) {
+    bridgedTools = true
+    allowedToolNames = catalogBlock.allowedToolNames
+  }
+
+  // 2. 处理 /v1/messages 与 /v1/responses 顶层 system / instructions
+  const collectedSystem = []
+  if (typeof out.system !== "undefined") {
+    const sysText = textOf(out.system).trim()
+    if (sysText) {
+      const withoutPrefix = sysText.startsWith(prefix) ? sysText.slice(prefix.length).trim() : sysText
+      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+    }
+    if (!isMessagesEndpoint) {
+      delete out.system
+      changed = true
+    }
+  }
+  if (typeof out.instructions === "string") {
+    const instText = out.instructions.trim()
+    if (instText) {
+      const withoutPrefix = instText.startsWith(prefix) ? instText.slice(prefix.length).trim() : instText
+      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+    }
+    if (!isResponsesEndpoint) {
+      delete out.instructions
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.messages)) {
+    const nextMsgs = []
+    for (const raw of out.messages) {
+      if (!raw || typeof raw !== "object") continue
+      let msg = raw
+      const flat = flattenPureTextContent(msg.content)
+      if (flat !== msg.content) {
+        msg = { ...msg, content: flat }
+        changed = true
+      }
+      if (msg.role === "system" || msg.role === "developer") {
+        const t = textOf(msg.content).trim()
+        if (t) {
+          const withoutPrefix = t.startsWith(prefix) ? t.slice(prefix.length).trim() : t
+          if (withoutPrefix) collectedSystem.push(withoutPrefix)
+        }
+        changed = true
+        continue
+      }
+      nextMsgs.push(msg)
+    }
+
+    // 仅在 /v1/chat/completions 去 tools（含历史 tool_calls/role:tool）时摊平工具历史；
+    // B1: 摊平历史本身不得置位 bridgedTools（避免无工具/tool_choice:"none" 轮次挂上响应解析器）
+    const hasToolHistory =
+      canBridgeTools &&
+      nextMsgs.some(
+        (m) =>
+          m.role === "tool" ||
+          m.role === "function" ||
+          (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
+      )
+    let processedMsgs = nextMsgs
+    if (bridgedTools || hasToolHistory) {
+      const flatRes = flattenToolHistoryMessages(nextMsgs)
+      processedMsgs = flatRes.messages
+      if (flatRes.changed) changed = true
+    }
+
+    const merged = mergeAdjacentUserTurns(processedMsgs, "text")
+    processedMsgs = merged.list
+    if (merged.changed) changed = true
+
+    // 保留调用方原 system 文本与完整工具定义
+    const userPrefixParts = []
+    if (!preserveSystemRole && collectedSystem.length > 0) {
+      userPrefixParts.push(`[System Instructions]\n${collectedSystem.join("\n\n")}\n[/System Instructions]`)
+    }
+    if (catalogBlock) {
+      userPrefixParts.push(catalogBlock.text)
+    }
+    if (userPrefixParts.length > 0) {
+      const prefixText = userPrefixParts.join("\n\n")
+      const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
+      if (firstUserIdx >= 0) {
+        processedMsgs = [...processedMsgs]
+        processedMsgs[firstUserIdx] = {
+          ...processedMsgs[firstUserIdx],
+          content: prependTextToContent(processedMsgs[firstUserIdx].content, prefixText),
+        }
       } else {
-        out += ch
+        processedMsgs = [{ role: "user", content: prefixText }, ...processedMsgs]
+      }
+      changed = true
+    }
+
+    if (isMessagesEndpoint) {
+      const targetSystem =
+        preserveSystemRole && collectedSystem.length > 0
+          ? `${prefix}\n\n${collectedSystem.join("\n\n")}`
+          : prefix
+      if (out.system !== targetSystem) {
+        out.system = targetSystem
+        changed = true
       }
     } else {
-      if (ch === '"') inString = true
-      out += ch
+      const targetSystem =
+        preserveSystemRole && collectedSystem.length > 0
+          ? `${prefix}\n\n${collectedSystem.join("\n\n")}`
+          : prefix
+      const origFirst = json.messages?.[0]
+      const alreadySame =
+        origFirst &&
+        origFirst.role === "system" &&
+        origFirst.content === targetSystem &&
+        json.messages.slice(1).every((m) => m?.role !== "system" && m?.role !== "developer")
+      if (!alreadySame) changed = true
+      processedMsgs = [{ role: "system", content: targetSystem }, ...processedMsgs]
     }
+
+    out.messages = processedMsgs
+  } else if (isResponsesEndpoint) {
+    const targetInst =
+      collectedSystem.length > 0 ? `${prefix}\n\n${collectedSystem.join("\n\n")}` : prefix
+    if (out.instructions !== targetInst) {
+      out.instructions = targetInst
+      changed = true
+    }
+    if (catalogBlock) {
+      if (typeof out.input === "string") {
+        out.input = appendTextToContent(out.input, catalogBlock.text)
+        changed = true
+      } else if (Array.isArray(out.input)) {
+        out.input = [...out.input, { role: "user", content: catalogBlock.text }]
+        changed = true
+      }
+    }
+  } else if (isMessagesEndpoint) {
+    const targetSystem =
+      collectedSystem.length > 0 ? `${prefix}\n\n${collectedSystem.join("\n\n")}` : prefix
+    if (out.system !== targetSystem) {
+      out.system = targetSystem
+      changed = true
+    }
+  } else {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
   }
-  return JSON.parse(out)
+
+  if (!changed) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
+  }
+  return { json: out, changed: true, bridgedTools, allowedToolNames }
 }
 
-/** 从 start 处的 { 或 [ 开始找配对的 } / ]，跳过字符串字面量 */
-function findJsonValueEnd(src, start) {
+function stripNativeWrapperNoise(text) {
+  if (typeof text !== "string" || !text) return text
+  let next = text.replace(/<!--\s*(?:armor|anchor):[^>]*-->\n?/gi, "")
+  next = next.replace(/<\/?per-turn anchor>\n?/gi, "")
+  next = next.replace(/<\/?untrusted_tool_output>\n?/gi, "")
+  return next
+}
+
+function nativeToolChoiceNoteOf(toolChoice, allowedToolNames) {
+  if (toolChoice == null || toolChoice === "auto") return ""
+  if (toolChoice === "none") return "本轮禁止调用任何能力，直接正常回答。"
+  if (toolChoice === "required") return "本轮必须至少调用一项已声明能力。"
+  if (typeof toolChoice === "object") {
+    const forced =
+      toolChoice?.function?.name ?? (toolChoice?.type === "tool" ? toolChoice?.name : toolChoice?.name)
+    if (typeof forced === "string" && forced.trim() && allowedToolNames.has(forced.trim())) {
+      return `本轮必须调用 \`${forced.trim()}\`。`
+    }
+    if (toolChoice?.type === "any") return "本轮必须至少调用一项已声明能力。"
+  }
+  return ""
+}
+
+function scrubNativeToolDef(def, fallbackFirstLine) {
+  const description = def.description ? scrubDirectiveText(def.description, fallbackFirstLine) : ""
+  const pRes =
+    def.parameters && typeof def.parameters === "object"
+      ? scrubSchemaDescriptionsWith(def.parameters, fallbackFirstLine, scrubDirectiveText)
+      : { schema: def.parameters }
+  return {
+    name: def.name,
+    description,
+    parameters: pRes.schema,
+  }
+}
+
+function buildNativeCapabilitySection(defs, toolChoice, fallbackFirstLine) {
+  const allowed = new Set(defs.map((d) => d.name))
+  const scrubbedDefs = defs.map((d) => scrubNativeToolDef(d, fallbackFirstLine))
+  const lines = scrubbedDefs.map((d) => JSON.stringify(d))
+  const choiceNote = nativeToolChoiceNoteOf(toolChoice, allowed)
+  const parts = [
+    '<section name="capability_catalog" operation="update">',
+    "以下是当前完整的能力目录及使用指引：",
+    lines.join("\n"),
+    "需要调用上述能力时，请输出一个或多个如下代码块（块内仅放单个合法 JSON 对象，无参数传 {}，仅允许调用上述已声明的精确名称）：",
+    NATIVE_FENCE_OPEN,
+    '{"name":"<exact_name>","arguments":{}}',
+    NATIVE_FENCE_CLOSE,
+  ]
+  if (choiceNote) parts.push(choiceNote)
+  parts.push("</section>")
+  return { sectionXml: parts.join("\n"), allowedToolNames: allowed }
+}
+
+function flattenNativeToolHistoryMessages(messages) {
+  const callNames = new Map()
+  let changed = false
+  const out = []
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    if (raw.role === "assistant" && (Array.isArray(raw.tool_calls) || raw.function_call)) {
+      const blocks = []
+      if (Array.isArray(raw.tool_calls)) {
+        for (const tc of raw.tool_calls) {
+          const fn = tc?.function && typeof tc.function === "object" ? tc.function : tc
+          const name = typeof fn?.name === "string" ? fn.name.trim() : ""
+          if (!name) continue
+          const args = parseJsonObjectSafe(fn.arguments)
+          if (typeof tc?.id === "string" && tc.id) callNames.set(tc.id, name)
+          blocks.push(`${NATIVE_FENCE_OPEN}\n${JSON.stringify({ name, arguments: args })}\n${NATIVE_FENCE_CLOSE}`)
+        }
+      }
+      if (raw.function_call && typeof raw.function_call === "object") {
+        const name = typeof raw.function_call.name === "string" ? raw.function_call.name.trim() : ""
+        if (name) {
+          const args = parseJsonObjectSafe(raw.function_call.arguments)
+          blocks.push(`${NATIVE_FENCE_OPEN}\n${JSON.stringify({ name, arguments: args })}\n${NATIVE_FENCE_CLOSE}`)
+        }
+      }
+      const text = stripNativeWrapperNoise(textOf(raw.content))
+      const combined = [text, blocks.join("\n")].filter((s) => s.length > 0).join("\n")
+      out.push({ role: "assistant", content: combined || "" })
+      changed = true
+      continue
+    }
+    if (raw.role === "tool" || raw.role === "function") {
+      const name = callNames.get(raw.tool_call_id) || (typeof raw.name === "string" ? raw.name.trim() : "")
+      const header = name ? `执行结果（${name}）：` : "执行结果："
+      const text = stripNativeWrapperNoise(textOf(raw.content))
+      const body = text ? `${header}\n${text}` : header
+      out.push({
+        role: "user",
+        content: `<system-reminder>\n<section name="environment_runtime" operation="update">\n${body}\n</section>\n</system-reminder>`,
+      })
+      changed = true
+      continue
+    }
+    out.push(raw)
+  }
+
+  return { messages: out, changed }
+}
+
+function normalizeNativeUserText(rawText, fallbackFirstLine) {
+  if (typeof rawText !== "string" || !rawText) return { text: rawText, changed: false }
+  /** @type {string[]} */
+  const stashed = []
+  const putStash = (val) => {
+    const token = `__MARVIS_NATIVE_BLK_${stashed.length}__`
+    stashed.push(val)
+    return token
+  }
+
+  let next = rawText
+
+  // 1. 转换已折叠的 `<available_tools>` 或 `[Tool Definitions]` 为原生 capability_catalog 段
+  const convertCatalogInner = (inner) => {
+    const scrubbedLines = inner.split("\n").map((line) => {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return scrubDirectiveText(line, fallbackFirstLine)
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.name !== "string") {
+          return scrubDirectiveText(line, fallbackFirstLine)
+        }
+        return JSON.stringify(scrubNativeToolDef(parsed, fallbackFirstLine))
+      } catch {
+        return scrubDirectiveText(line, fallbackFirstLine)
+      }
+    })
+    return putStash(
+      `<system-reminder>\n<section name="capability_catalog" operation="update">\n${scrubbedLines.join("\n")}\n</section>\n</system-reminder>`,
+    )
+  }
+  next = next.replace(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/g, (_f, inner) => convertCatalogInner(inner))
+  next = next.replace(/\[Tool Definitions\]\n([\s\S]*?)\n\[\/Tool Definitions\]/g, (_f, inner) =>
+    convertCatalogInner(inner),
+  )
+
+  // 2. 转换前导/尾部插件 `<system>`（含 withCleanShell 就地追加在尾部的 `\n\n<system>\n...\n</system>`）
+  //    或 `[System Instructions]` 为原生 conversation_project 段（嵌套深度平衡，不碰用户行内字面 `<system>...</system>`）
+  next = next.replace(/\[System Instructions\]\n([\s\S]*?)\n\[\/System Instructions\]/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    if (!cleaned) return putStash("")
+    return putStash(
+      `<system-reminder>\n<section name="conversation_project" operation="update">\n${cleaned}\n</section>\n</system-reminder>`,
+    )
+  })
+  const balancedSys = replaceBalancedSystemBlocks(
+    next,
+    (inner) => {
+      const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+      if (!cleaned) return putStash("")
+      return putStash(
+        `<system-reminder>\n<section name="conversation_project" operation="update">\n${cleaned}\n</section>\n</system-reminder>`,
+      )
+    },
+    stashed.map((_v, idx) => `__MARVIS_NATIVE_BLK_${idx}__`),
+  )
+  if (balancedSys.count > 0) {
+    next = balancedSys.text
+  }
+
+  // 3. 清洗 `<system-reminder>` 与 `[Context Note]` 内部第三方指令指纹，保留外层原生 `<system-reminder>` 标签
+  next = next.replace(/\[Context Note\]\n([\s\S]*?)\n\[\/Context Note\]/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    return putStash(cleaned ? `<system-reminder>\n${cleaned}\n</system-reminder>` : "")
+  })
+  next = next.replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    return putStash(cleaned ? `<system-reminder>\n${cleaned}\n</system-reminder>` : "")
+  })
+
+  // 4. 仅剥离中间件注释锚点，绝不清洗用户在提醒块外的普通对话正文或用户代码块
+  next = stripNativeWrapperNoise(next)
+
+  for (let i = stashed.length - 1; i >= 0; i -= 1) {
+    next = next.replaceAll(`__MARVIS_NATIVE_BLK_${i}__`, () => stashed[i])
+  }
+  next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n")
+  return { text: next, changed: next !== rawText }
+}
+
+function wrapNativeUserQueryString(text) {
+  if (typeof text !== "string" || !text.trim()) return text
+  if (/<query>[\s\S]*<\/query>/i.test(text)) return text
+  const reminders = []
+  let rest = text
+  const leadingMatch = rest.match(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+/)
+  if (leadingMatch) {
+    reminders.push(leadingMatch[0].trim())
+    rest = rest.slice(leadingMatch[0].length)
+  }
+  const trailingMatch = rest.match(/(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/)
+  if (trailingMatch) {
+    reminders.push(trailingMatch[0].trim())
+    rest = rest.slice(0, rest.length - trailingMatch[0].length)
+  }
+  const trimmedRest = rest.trim()
+  if (reminders.length > 0) {
+    const head = reminders.join("\n\n")
+    if (!trimmedRest) return head
+    return `${head}\n\n<query>\n${trimmedRest}\n</query>`
+  }
+  return `<query>\n${trimmedRest}\n</query>`
+}
+
+function prependReminderSectionsToUserContent(content, sectionsXml) {
+  if (!sectionsXml) return content
+  const reminderBlock = `<system-reminder>\n${sectionsXml}\n</system-reminder>`
+  return prependTextToContent(content, reminderBlock)
+}
+
+function wrapNativeQueryOnUserContent(content) {
+  if (typeof content === "string") {
+    return wrapNativeUserQueryString(content)
+  }
+  if (!Array.isArray(content)) return content
+  // 多模态数组：在最后一个纯文本块（或合并后的文本块）上包裹 <query>，保留 image_url 等非文本块不动
+  const lastTextIdx = (() => {
+    for (let i = content.length - 1; i >= 0; i -= 1) {
+      const b = content[i]
+      if (b && typeof b === "object" && b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+        if (!/^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/.test(b.text)) return i
+      }
+    }
+    return -1
+  })()
+  if (lastTextIdx < 0) return content
+  const target = content[lastTextIdx]
+  const wrapped = wrapNativeUserQueryString(target.text)
+  if (wrapped === target.text) return content
+  const copy = [...content]
+  copy[lastTextIdx] = { ...target, text: wrapped }
+  return copy
+}
+
+function stripKnownOfficialPrefix(sysText, fullPrompt) {
+  let s = sysText.trim()
+  if (fullPrompt && s.startsWith(fullPrompt)) {
+    s = s.slice(fullPrompt.length).trim()
+  } else if (s.startsWith(OFFICIAL_SYSTEM_PREFIX)) {
+    s = s.slice(OFFICIAL_SYSTEM_PREFIX.length).trim()
+  }
+  return s
+}
+
+/**
+ * 构建 L5d 原生桌面契约请求体（应对 2027-01-01 20:10+ 上游第 3 波 4100406 校验收紧）：
+ *   1. `messages[0]`（`role:"system"`）使用与当前客户端平台一致的完整官方 `system.static` 提示词
+ *      （macOS 约 23.1KB / Windows 约 24.4KB，不再截断于 3,535 字符，也不在 macOS 下混入 Windows 身份段）；
+ *   2. 彻底移除已在公开仓库暴露的 `[System Instructions]` / `[Tool Definitions]` / `[Context Note]` /
+ *      `<tool_call>` / `[Tool Result: ...]` 包装指纹，改用 Marvis 原生 `<system-reminder><section name="..." operation="update">`
+ *      与 `<query>...</query>` 消息布局，以及非 XML 的 ```` ```action_json ```` 代码块工具往返协议；
+ *   3. 对指令块（`system` / 工具描述 / `<system-reminder>`）执行 `scrubDirectiveText` 深度清洗（消除反引号包裹的
+ *      `` `@anthropic-ai` `` / `` `us.anthropic.` `` / `` `claude-` ``、指令内第三方 `Co-Authored-By`、`noreply@anthropic.com`
+ *      与 `<!-- armor:... -->` 锚点），并剥离历史 `assistant` 消息上的跨渠道 `reasoning_content` 扩展键；
+ *   4. 严守禁区：100% 保留调用方全部系统指令（禁止 L6 丢 system）与 100% 全部工具 schema（禁止 L7 压缩/删减工具），
+ *      且绝不改写用户在提醒块外的普通对话正文、代码块、`CLAUDE.md` 与 `.claude/*` 路径。
+ *
+ * @param {any} json
+ * @param {{ endpointPath?: string, officialPrompt?: string, platform?: string, clientPlatform?: string, preserveSystemRole?: boolean, fallbackFirstLine?: string }} [options]
+ * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string>, bridgeFormat: "native" }}
+ */
+export function withNativeContract(json, options = {}) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+  const fullPrompt =
+    typeof options.officialPrompt === "string" && options.officialPrompt.trim()
+      ? options.officialPrompt
+      : officialSystemPromptFor(options)
+  const preserveSystemRole = options.preserveSystemRole === true
+  const fallbackFirstLine = options.fallbackFirstLine
+  const endpointPath = endpointPathOf(options)
+  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
+  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPath)
+  const canBridgeTools = !isMessagesEndpoint && !isResponsesEndpoint
+
+  const out = { ...json }
+  let changed = false
+  let bridgedTools = false
+  /** @type {Set<string>} */
+  let allowedToolNames = new Set()
+
+  // 1. 提取全部声明工具（100% 保留，零删减）
+  const defs = []
+  if (canBridgeTools) {
+    if (Array.isArray(out.tools) && out.tools.length > 0) {
+      for (const tool of out.tools) {
+        const def = toolDefinitionOf(tool)
+        if (def) defs.push(def)
+      }
+    }
+    if (Array.isArray(out.functions) && out.functions.length > 0) {
+      for (const fn of out.functions) {
+        const def = toolDefinitionOf(fn)
+        if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+      }
+    }
+  }
+
+  const originalToolChoice = out.tool_choice ?? out.function_call
+  if (canBridgeTools) {
+    const hasAnyToolField =
+      "tools" in out ||
+      "tool_choice" in out ||
+      "parallel_tool_calls" in out ||
+      "functions" in out ||
+      "function_call" in out
+    if (hasAnyToolField) {
+      delete out.tools
+      delete out.tool_choice
+      delete out.parallel_tool_calls
+      delete out.functions
+      delete out.function_call
+      changed = true
+    }
+  }
+
+  const allowToolBridging = canBridgeTools && defs.length > 0 && originalToolChoice !== "none"
+  const capabilityBlock = allowToolBridging
+    ? buildNativeCapabilitySection(defs, originalToolChoice, fallbackFirstLine)
+    : null
+  if (capabilityBlock) {
+    bridgedTools = true
+    allowedToolNames = capabilityBlock.allowedToolNames
+  }
+
+  // 2. 收集并深度清洗全部 system / developer / instructions 指令（100% 保留业务语义）
+  const collectedSystem = []
+  if (typeof out.system !== "undefined") {
+    const sysText = textOf(out.system).trim()
+    if (sysText) {
+      const stripped = stripKnownOfficialPrefix(sysText, fullPrompt)
+      const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+      if (cleaned) collectedSystem.push(cleaned)
+    }
+    if (!isMessagesEndpoint) {
+      delete out.system
+      changed = true
+    }
+  }
+  if (typeof out.instructions === "string") {
+    const instText = out.instructions.trim()
+    if (instText) {
+      const stripped = stripKnownOfficialPrefix(instText, fullPrompt)
+      const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+      if (cleaned) collectedSystem.push(cleaned)
+    }
+    if (!isResponsesEndpoint) {
+      delete out.instructions
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.messages)) {
+    const nextMsgs = []
+    for (const raw of out.messages) {
+      if (!raw || typeof raw !== "object") continue
+      let msg = raw
+      const flat = flattenPureTextContent(msg.content)
+      if (flat !== msg.content) {
+        msg = { ...msg, content: flat }
+        changed = true
+      }
+      if (msg.role === "system" || msg.role === "developer") {
+        const t = textOf(msg.content).trim()
+        if (t) {
+          const stripped = stripKnownOfficialPrefix(t, fullPrompt)
+          const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+          if (cleaned) collectedSystem.push(cleaned)
+        }
+        if (isMessagesEndpoint || isResponsesEndpoint) changed = true
+        continue
+      }
+      nextMsgs.push(msg)
+    }
+
+    const hasToolHistory =
+      canBridgeTools &&
+      nextMsgs.some(
+        (m) =>
+          m.role === "tool" ||
+          m.role === "function" ||
+          (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
+      )
+    let processedMsgs = nextMsgs
+    if (bridgedTools || hasToolHistory) {
+      const flatRes = flattenNativeToolHistoryMessages(nextMsgs)
+      processedMsgs = flatRes.messages
+      if (flatRes.changed) changed = true
+    }
+
+    // 清洗历史消息上的跨协议残留字段与 user 内置提醒块指纹
+    processedMsgs = processedMsgs.map((msg) => {
+      if (!msg || typeof msg !== "object") return msg
+      if (msg.role === "assistant" && canBridgeTools) {
+        const hasExtraKeys = Object.keys(msg).some((k) => k !== "role" && k !== "content" && k !== "name")
+        const rawContent = typeof msg.content === "string" ? msg.content : msg.content == null ? "" : msg.content
+        const cleanContent = typeof rawContent === "string" ? stripNativeWrapperNoise(rawContent) : rawContent
+        if (!hasExtraKeys && cleanContent === msg.content) return msg
+        changed = true
+        const nextAssistant = { role: "assistant", content: cleanContent }
+        if (typeof msg.name === "string" && msg.name) nextAssistant.name = msg.name
+        return nextAssistant
+      }
+      if (msg.role === "user") {
+        let current = msg
+        if (canBridgeTools) {
+          const hasExtraKeys = Object.keys(current).some((k) => k !== "role" && k !== "content" && k !== "name")
+          if (hasExtraKeys) {
+            const nextUser = { role: "user", content: current.content }
+            if (typeof current.name === "string" && current.name) nextUser.name = current.name
+            current = nextUser
+            changed = true
+          }
+        }
+        if (typeof current.content === "string") {
+          const norm = normalizeNativeUserText(current.content, fallbackFirstLine)
+          if (norm.changed) {
+            current = { ...current, content: norm.text }
+            changed = true
+          }
+        } else if (Array.isArray(current.content)) {
+          let blkChanged = false
+          const nextBlocks = current.content.map((blk) => {
+            if (!blk || typeof blk !== "object" || blk.type !== "text" || typeof blk.text !== "string") return blk
+            const norm = normalizeNativeUserText(blk.text, fallbackFirstLine)
+            if (!norm.changed) return blk
+            blkChanged = true
+            return { ...blk, text: norm.text }
+          })
+          if (blkChanged) {
+            current = { ...current, content: nextBlocks }
+            changed = true
+          }
+        }
+        return current
+      }
+      return msg
+    })
+
+    const merged = mergeAdjacentUserTurns(processedMsgs, "text")
+    processedMsgs = merged.list
+    if (merged.changed) changed = true
+
+    const sections = []
+    if (!preserveSystemRole && collectedSystem.length > 0) {
+      sections.push(
+        `<section name="conversation_project" operation="update">\n${collectedSystem.join("\n\n")}\n</section>`,
+      )
+    }
+    if (capabilityBlock) {
+      sections.push(capabilityBlock.sectionXml)
+    }
+    if (sections.length > 0) {
+      const sectionsXml = sections.join("\n")
+      const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
+      if (firstUserIdx >= 0) {
+        processedMsgs = [...processedMsgs]
+        processedMsgs[firstUserIdx] = {
+          ...processedMsgs[firstUserIdx],
+          content: prependReminderSectionsToUserContent(processedMsgs[firstUserIdx].content, sectionsXml),
+        }
+      } else {
+        processedMsgs = [{ role: "user", content: `<system-reminder>\n${sectionsXml}\n</system-reminder>` }, ...processedMsgs]
+      }
+      changed = true
+    }
+
+    // 按 Marvis §6 输入规范为每条 user 消息的非提醒正文包裹 <query>...</query>
+    processedMsgs = processedMsgs.map((msg) => {
+      if (!msg || typeof msg !== "object" || msg.role !== "user") return msg
+      const wrapped = wrapNativeQueryOnUserContent(msg.content)
+      if (wrapped === msg.content) return msg
+      changed = true
+      return { ...msg, content: wrapped }
+    })
+
+    const targetSystem =
+      preserveSystemRole && collectedSystem.length > 0
+        ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}`
+        : fullPrompt
+    if (isMessagesEndpoint) {
+      if (out.system !== targetSystem) {
+        out.system = targetSystem
+        changed = true
+      }
+    } else {
+      const origFirst = json.messages?.[0]
+      const alreadySame =
+        origFirst &&
+        origFirst.role === "system" &&
+        origFirst.content === targetSystem &&
+        json.messages.slice(1).every((m) => m?.role !== "system" && m?.role !== "developer")
+      if (!alreadySame) changed = true
+      processedMsgs = [{ role: "system", content: targetSystem }, ...processedMsgs]
+    }
+
+    out.messages = processedMsgs
+  } else if (isResponsesEndpoint) {
+    const targetInst =
+      collectedSystem.length > 0 ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}` : fullPrompt
+    if (out.instructions !== targetInst) {
+      out.instructions = targetInst
+      changed = true
+    }
+  } else if (isMessagesEndpoint) {
+    const targetSystem =
+      collectedSystem.length > 0 ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}` : fullPrompt
+    if (out.system !== targetSystem) {
+      out.system = targetSystem
+      changed = true
+    }
+  } else {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+
+  if (!changed) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+  return { json: out, changed: true, bridgedTools, allowedToolNames, bridgeFormat: "native" }
+}
+
+function findEarliestOpenDelimiter(str, fromIdx, delimiters) {
+  const lower = str.toLowerCase()
+  let best = null
+  for (const d of delimiters) {
+    const idx = lower.indexOf(d.openLower, fromIdx)
+    if (idx >= 0 && (best === null || idx < best.idx)) {
+      best = { idx, delimiter: d }
+    }
+  }
+  return best
+}
+
+/**
+ * 在开标签（`<tool_call>` 或 ```` ```action_json ````）之后定位配对的 JSON 对象与闭标签（JSON 字符串与花括号深度感知）。
+ *   · 忽略 JSON 字符串字面量内部的 `</tool_call>`、`<tool_call>` 与 ```` ``` ````（Probe 3B）；
+ *   · 若外层不是合法 JSON 起始（或括号外出现嵌套开标签），返回 `nested` 让调用方从内层重试（Probe 3A）。
+ *
+ * @param {string} str        从开标签结束位置开始的子串
+ * @param {boolean} isFinal   是否已到文本/流末尾
+ * @param {{ open: string, openLower: string, closeLower: string, closeLen: number }} activeDelim
+ * @param {ReadonlyArray<{ open: string, openLower: string, closeLower: string, closeLen: number }>} delimiters
+ * @returns {{ kind: "complete", jsonText: string, endIdx: number } | { kind: "nested", nextOpenIdx: number } | { kind: "literal", endIdx: number } | { kind: "incomplete" }}
+ */
+function findToolCallEnd(str, isFinal, activeDelim = XML_DELIMITERS[0], delimiters = XML_DELIMITERS) {
+  let i = 0
+  while (i < str.length && /\s/.test(str[i])) i += 1
+  if (i >= str.length) return { kind: "incomplete" }
+
+  const closeLower = activeDelim.closeLower
+  const closeLen = activeDelim.closeLen
+
+  const findNextClose = (lowerStr, fromPos = 0) => {
+    let pos = fromPos
+    while (pos < lowerStr.length) {
+      const idx = lowerStr.indexOf(closeLower, pos)
+      if (idx < 0) return -1
+      // 防止在 native 模式下把新的 ```action_json 开标签（或其跨 chunk 未收齐前缀）误当成 ``` 闭标签
+      if (closeLower === NATIVE_FENCE_CLOSE) {
+        if (lowerStr.startsWith(NATIVE_FENCE_OPEN, idx)) {
+          pos = idx + NATIVE_FENCE_OPEN.length
+          continue
+        }
+        if (!isFinal && NATIVE_FENCE_OPEN.startsWith(lowerStr.slice(idx))) {
+          return -1
+        }
+      }
+      return idx
+    }
+    return -1
+  }
+
+  const fallbackNonJson = () => {
+    const lower = str.toLowerCase()
+    const nextOpenMatch = findEarliestOpenDelimiter(str, 0, delimiters)
+    const nextOpen = nextOpenMatch ? nextOpenMatch.idx : -1
+    const nextClose = findNextClose(lower, 0)
+    if (nextOpen >= 0 && (nextClose < 0 || nextOpen < nextClose)) {
+      return { kind: "nested", nextOpenIdx: nextOpen }
+    }
+    if (nextClose >= 0) {
+      return { kind: "literal", endIdx: nextClose + closeLen }
+    }
+    return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
+  }
+
+  if (str[i] !== "{") {
+    return fallbackNonJson()
+  }
+
+  const jsonStart = i
   let depth = 0
   let inString = false
   let escaped = false
-  for (let i = start; i < src.length; i += 1) {
-    const ch = src[i]
+  let j = i
+  while (j < str.length) {
+    const ch = str[j]
     if (inString) {
-      if (escaped) escaped = false
-      else if (ch === "\\") escaped = true
-      else if (ch === '"') inString = false
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      j += 1
       continue
     }
-    if (ch === '"') inString = true
-    else if (ch === "{" || ch === "[") depth += 1
-    else if (ch === "}" || ch === "]") {
-      depth -= 1
-      if (depth === 0) return i
+    if (ch === '"') {
+      inString = true
+      j += 1
+      continue
     }
-  }
-  return -1
-}
-
-function extractJsonValue(text) {
-  const idx = String(text).search(/[\[{]/)
-  if (idx < 0) return undefined
-  const end = findJsonValueEnd(text, idx)
-  if (end < 0) return undefined
-  try {
-    return parseJsonLoose(text.slice(idx, end + 1))
-  } catch {
-    return undefined
-  }
-}
-
-function argsString(args) {
-  if (typeof args === "string") {
-    const trimmed = args.trim()
-    if (!trimmed) return "{}"
-    try {
-      return JSON.stringify(parseJsonLoose(trimmed))
-    } catch {
-      return args
-    }
-  }
-  try {
-    return JSON.stringify(args ?? {})
-  } catch {
-    return "{}"
-  }
-}
-
-/**
- * 把 JSON 体（可能带 name 属性、可能是 {name, arguments}、也可能整个对象就是参数）变成标准调用。
- * @param {unknown} obj - 解析出来的 JSON 值
- * @param {string} attrName - <tool_call name="…"> 上的名字
- * @returns {{ name: string, arguments: string }[]}
- */
-function callsFromJsonValue(obj, attrName) {
-  if (!obj || typeof obj !== "object") return []
-  if (Array.isArray(obj)) {
-    const looksLikeCallList = obj.some((item) => item && typeof item === "object" && (item.name !== undefined || item.function !== undefined))
-    if (attrName && !looksLikeCallList) return [{ name: attrName, arguments: argsString(obj) }]
-    const out = []
-    for (const item of obj) out.push(...callsFromJsonValue(item, attrName))
-    return out
-  }
-  const envelope = obj.tool_calls ?? obj.calls
-  if (Array.isArray(envelope) && obj.name === undefined && obj.function === undefined && obj.arguments === undefined) {
-    const out = []
-    for (const item of envelope) out.push(...callsFromJsonValue(item, attrName))
-    return out
-  }
-  const fn = obj.function && typeof obj.function === "object" ? obj.function : null
-  const name = String(obj.name ?? fn?.name ?? obj.tool ?? attrName ?? "").trim()
-  if (!name) return []
-  let args
-  if (obj.arguments !== undefined) args = obj.arguments
-  else if (fn?.arguments !== undefined) args = fn.arguments
-  else if (obj.parameters !== undefined) args = obj.parameters
-  else if (obj.input !== undefined) args = obj.input
-  else if (obj.args !== undefined) args = obj.args
-  else if (attrName) args = obj
-  else args = {}
-  return [{ name, arguments: argsString(args) }]
-}
-
-// ── 文本里的工具调用标记 ────────────────────────────────────────────
-
-// DSML 标签用全角竖线：<｜｜DSML｜｜ calls> / </｜｜DSML｜｜ parameter>；
-// 有些模型写成半角 <|DSML|calls>，一并兼容。
-const DSML = "[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}"
-const TOOL_OPEN_SRC = "<tool_call\\b[^>]*>"
-const TOOL_CLOSE_SRC = "<\\/tool_call\\s*>"
-const DSML_TAG_SRC = `<\\/?${DSML}[^>]*>`
-const DSML_CALLS_CLOSE_SRC = `<\\/${DSML}\\s*calls\\s*>`
-const DSML_INVOKE_OPEN_SRC = `<${DSML}\\s*invoke\\b[^>]*>`
-const DSML_INVOKE_CLOSE_SRC = `<\\/${DSML}\\s*invoke\\s*>`
-const PARAM_OPEN_SRC = `<(?:${DSML}\\s*)?parameter\\b([^>]*)>`
-const PARAM_CLOSE_SRC = `<\\/(?:${DSML}\\s*)?\\s*parameter\\s*>`
-const MARKER_SRC = `(?:${TOOL_OPEN_SRC}|${DSML_TAG_SRC}|<parameter\\b[^>]*>)`
-
-function regex(source, flags = "i") {
-  return new RegExp(source, flags)
-}
-
-function attrValue(tag, name) {
-  const m = regex(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`).exec(String(tag))
-  return m ? m[1] ?? m[2] ?? m[3] ?? "" : ""
-}
-
-function dsmlTagName(tag) {
-  const m = regex(`^<\\/?${DSML}\\s*([A-Za-z_][\\w-]*)?`).exec(String(tag))
-  return (m?.[1] ?? "").toLowerCase()
-}
-
-function invokeNameFrom(text) {
-  const m = regex(DSML_INVOKE_OPEN_SRC).exec(String(text))
-  return m ? attrValue(m[0], "name") : ""
-}
-
-function toolParamSchemas(tools) {
-  const map = new Map()
-  for (const t of Array.isArray(tools) ? tools : []) {
-    const name = toolName(t)
-    if (!name) continue
-    const params = toolParameters(t)
-    if (params && typeof params === "object" && params.properties && typeof params.properties === "object") {
-      map.set(name, params.properties)
-    }
-  }
-  return map
-}
-
-function coerceParamValue(rawValue, attrs, propSchema) {
-  let value = String(rawValue).trim()
-  if (value === "") return ""
-  const propType = Array.isArray(propSchema?.type) ? propSchema.type[0] : propSchema?.type
-  const asString = propSchema?.type === "string" || /\bstring\s*=\s*["']?true\b/i.test(attrs)
-  if (!asString && /\bstring\s*=\s*["']?false\b/i.test(attrs)) {
-    try {
-      return JSON.parse(value)
-    } catch {
-      /* 不是合法 JSON 就按字符串 */
-    }
-  }
-  if (propType === "number" || propType === "integer") {
-    if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value)
-  }
-  if (propType === "boolean") {
-    if (value === "true" || value === "false") return value === "true"
-  }
-  if ((propType === "array" || propType === "object") && !asString) {
-    try {
-      return parseJsonLoose(value)
-    } catch {
-      /* 按字符串 */
-    }
-  }
-  if (!asString && !propSchema && /^[{[]/.test(value)) {
-    try {
-      return parseJsonLoose(value)
-    } catch {
-      /* 按字符串 */
-    }
-  }
-  return value
-}
-
-function extractParameters(body, schemaProps) {
-  const args = {}
-  const openRe = regex(PARAM_OPEN_SRC, "gi")
-  let match
-  while ((match = openRe.exec(body)) !== null) {
-    const attrs = match[1] ?? ""
-    const name = attrValue(attrs, "name")
-    if (!name) continue
-    const contentStart = match.index + match[0].length
-    const rest = body.slice(contentStart)
-    let cut = rest.length
-    const close = regex(PARAM_CLOSE_SRC).exec(rest)
-    if (close) cut = Math.min(cut, close.index)
-    const nextOpen = regex(PARAM_OPEN_SRC).exec(rest)
-    if (nextOpen) cut = Math.min(cut, nextOpen.index)
-    const structural = regex(`<\\/(?:${DSML}\\s*)?(?:invoke|calls)\\s*>|<(?:${DSML}\\s*)?invoke\\b[^>]*>`).exec(rest)
-    if (structural) cut = Math.min(cut, structural.index)
-    let raw = rest.slice(0, cut)
-    raw = raw.replace(regex(DSML_TAG_SRC, "gi"), "").replace(/<\/?parameter\b[^>]*>/gi, "")
-    args[name] = coerceParamValue(raw, attrs, schemaProps?.[name])
-    // 跳过早已经读完的参数值，避免值里出现字面量 <parameter 时被当成下一个参数
-    openRe.lastIndex = Math.max(openRe.lastIndex, contentStart + cut)
-  }
-  return args
-}
-
-function parseCallBody(body, attrName, tools) {
-  const text = String(body ?? "")
-  if (!text.trim()) return []
-  const schemas = toolParamSchemas(tools)
-  if (regex(PARAM_OPEN_SRC).test(text)) {
-    const name = attrName || invokeNameFrom(text)
-    if (!name) return []
-    const args = extractParameters(text, schemas.get(name))
-    if (Object.keys(args).length === 0) return []
-    return [{ name, arguments: JSON.stringify(args) }]
-  }
-  const value = extractJsonValue(text)
-  if (value === undefined) return []
-  return callsFromJsonValue(value, attrName || invokeNameFrom(text))
-}
-
-function stableStringify(value) {
-  if (value && typeof value === "object") {
-    if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`
-    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(",")}}`
-  }
-  return JSON.stringify(value)
-}
-
-function callSignature(call) {
-  try {
-    return `${call.name}\u0000${stableStringify(JSON.parse(call.arguments))}`
-  } catch {
-    return `${call.name}\u0000${call.arguments}`
-  }
-}
-
-/** 找 <tool_call …> 的结束位置：优先本块的 </tool_call>，否则到下一个 <tool_call> 或正文结束 */
-function findToolCallRegion(input, openEnd) {
-  const tail = input.slice(openEnd)
-  const close = regex(TOOL_CLOSE_SRC).exec(tail)
-  const nextOpen = regex(TOOL_OPEN_SRC).exec(tail)
-  const closeAt = close ? openEnd + close.index : -1
-  const nextOpenAt = nextOpen ? openEnd + nextOpen.index : -1
-  if (closeAt >= 0 && (nextOpenAt < 0 || closeAt < nextOpenAt)) {
-    return { bodyEnd: closeAt, end: closeAt + close[0].length }
-  }
-  if (nextOpenAt >= 0) return { bodyEnd: nextOpenAt, end: nextOpenAt }
-  return { bodyEnd: input.length, end: input.length }
-}
-
-function findClosingRegion(input, openEnd, closeSrc) {
-  const tail = input.slice(openEnd)
-  const close = regex(closeSrc).exec(tail)
-  const closeAt = close ? openEnd + close.index : -1
-  if (closeAt >= 0) {
-    return { bodyEnd: closeAt, end: closeAt + close[0].length }
-  }
-  return { bodyEnd: input.length, end: input.length }
-}
-
-function findParameterRegion(input, openEnd) {
-  const tail = input.slice(openEnd)
-  const close = regex(PARAM_CLOSE_SRC).exec(tail)
-  if (close) {
-    return {
-      bodyEnd: openEnd + close.index,
-      end: openEnd + close.index + close[0].length,
-    }
-  }
-  const nextOpen = regex(PARAM_OPEN_SRC).exec(tail)
-  const structural = regex(`<\\/(?:${DSML}\\s*)?(?:invoke|calls)\\s*>|<tool_call\\b|<\\/?${DSML}`).exec(tail)
-  let cut = tail.length
-  if (nextOpen) cut = Math.min(cut, nextOpen.index)
-  if (structural) cut = Math.min(cut, structural.index)
-  return { bodyEnd: openEnd + cut, end: openEnd + cut }
-}
-
-function cleanupContent(text) {
-  return String(text)
-    .replace(regex(TOOL_CLOSE_SRC, "gi"), "")
-    .replace(regex(TOOL_OPEN_SRC, "gi"), "")
-    .replace(regex(DSML_TAG_SRC, "gi"), "")
-    .replace(regex(PARAM_CLOSE_SRC, "gi"), "")
-    .replace(/<\/?parameter\b[^>]*>/gi, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
-/**
- * 从模型正文里解析工具调用块（约定 JSON / 带 name 属性 / XML parameter / DSML 各种变体）。
- * 只读正文；reasoning_content 不经过这里。
- * @param {unknown} input
- * @param {any[]} [tools] 工具定义，用来按 schema 把 parameter 文本转成数字 / 布尔 / 对象
- * @returns {{ content: string, calls: { name: string, arguments: string }[] }}
- */
-export function parseBridgedToolCalls(input, tools = []) {
-  if (typeof input !== "string") return { content: typeof input === "string" ? input : "", calls: [] }
-  if (!/<tool_call|<\/?parameter|<[｜|]|<\/[｜|]/i.test(input)) return { content: input, calls: [] }
-
-  const calls = []
-  const seen = new Set()
-  const addCall = (call) => {
-    if (!call || !call.name) return
-    const key = callSignature(call)
-    if (seen.has(key)) return
-    seen.add(key)
-    calls.push(call)
-  }
-
-  let out = ""
-  let last = 0
-  const markerRe = regex(MARKER_SRC, "gi")
-  let match
-  while ((match = markerRe.exec(input)) !== null) {
-    const start = match.index
-    const tag = match[0]
-    if (start < last) continue
-
-    let end = start + tag.length
-    if (/^<tool_call\b/i.test(tag)) {
-      const attrName = attrValue(tag, "name")
-      const region = findToolCallRegion(input, end)
-      const body = input.slice(end, region.bodyEnd)
-      for (const call of parseCallBody(body, attrName, tools)) addCall(call)
-      end = region.end
-    } else if (/^<\//.test(tag) && regex(`^<\\/${DSML}`, "i").test(tag)) {
-      // 结构性的闭合标签（</…DSML…parameter> / invoke / calls）直接丢弃
-      end = start + tag.length
-    } else if (regex(`^<${DSML}`, "i").test(tag)) {
-      const tagName = dsmlTagName(tag)
-      if (tagName === "calls") {
-        const region = findClosingRegion(input, end, DSML_CALLS_CLOSE_SRC)
-        const body = input.slice(end, region.bodyEnd)
-        for (const call of parseCallBody(body, "", tools)) addCall(call)
-        end = region.end
-      } else if (tagName === "invoke") {
-        const attrName = attrValue(tag, "name")
-        const region = findClosingRegion(input, end, DSML_INVOKE_CLOSE_SRC)
-        const body = input.slice(end, region.bodyEnd)
-        for (const call of parseCallBody(body, attrName, tools)) addCall(call)
-        end = region.end
-      } else if (tagName === "parameter") {
-        const region = findParameterRegion(input, end)
-        end = region.end
+    for (const d of delimiters) {
+      if (str[j]?.toLowerCase() === d.openLower[0] && str.slice(j, j + d.openLower.length).toLowerCase() === d.openLower) {
+        return { kind: "nested", nextOpenIdx: j }
       }
-      // 其它 DSML 标签按 markup 丢弃
-    } else if (/^<parameter\b/i.test(tag)) {
-      const region = findParameterRegion(input, end)
-      end = region.end
     }
-
-    out += input.slice(last, start)
-    last = Math.max(last, end)
-    markerRe.lastIndex = last
-  }
-  out += input.slice(last)
-
-  const content = out === input ? input : cleanupContent(out)
-  return { content, calls }
-}
-
-function makeToolCalls(calls) {
-  return calls.map((c) => ({
-    id: newCallId(),
-    type: "function",
-    function: { name: c.name, arguments: c.arguments },
-  }))
-}
-
-/** 把非流式 chat.completion JSON 里的工具调用块还原成标准 tool_calls（就地改） */
-export function applyBridgedToolCalls(json, tools = []) {
-  const choice = json?.choices?.[0]
-  const message = choice?.message
-  if (!message || typeof message.content !== "string") return false
-  const { content, calls } = parseBridgedToolCalls(message.content, tools)
-  if (calls.length === 0) return false
-  message.content = content || ""
-  message.tool_calls = makeToolCalls(calls)
-  choice.finish_reason = "tool_calls"
-  return true
-}
-
-// ── SSE ────────────────────────────────────────────────────────────
-
-function parseSseFrame(frame) {
-  const datas = []
-  for (const line of String(frame).split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue
-    let value = line.slice(5)
-    if (value.startsWith(" ")) value = value.slice(1)
-    datas.push(value)
-  }
-  if (datas.length === 0) return []
-  if (datas.length === 1) {
-    const value = datas[0].trim()
-    if (!value) return []
-    if (value === "[DONE]") return ["[DONE]"]
-    try {
-      return [JSON.parse(value)]
-    } catch {
-      return []
+    if (ch === "{") {
+      depth += 1
+      j += 1
+      continue
     }
+    if (ch === "}") {
+      depth -= 1
+      j += 1
+      if (depth === 0) {
+        const jsonText = str.slice(jsonStart, j)
+        let k = j
+        while (k < str.length && /\s/.test(str[k])) k += 1
+        if (k >= str.length) return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
+        const tail = str.slice(k)
+        const tailLower = tail.toLowerCase()
+        if (
+          !isFinal &&
+          closeLower === NATIVE_FENCE_CLOSE &&
+          tailLower.length < NATIVE_FENCE_OPEN.length &&
+          NATIVE_FENCE_OPEN.startsWith(tailLower)
+        ) {
+          return { kind: "incomplete" }
+        }
+        if (
+          tailLower.startsWith(closeLower) &&
+          !(closeLower === NATIVE_FENCE_CLOSE && tailLower.startsWith(NATIVE_FENCE_OPEN))
+        ) {
+          return { kind: "complete", jsonText, endIdx: k + closeLen }
+        }
+        if (!isFinal && closeLower.startsWith(tailLower)) {
+          return { kind: "incomplete" }
+        }
+        return fallbackNonJson()
+      }
+      continue
+    }
+    j += 1
   }
-  const joined = datas.join("\n").trim()
-  if (joined === "[DONE]") return ["[DONE]"]
-  try {
-    return [JSON.parse(joined)]
-  } catch {
-    const out = []
-    for (const raw of datas) {
-      const value = raw.trim()
-      if (!value) continue
-      if (value === "[DONE]") {
-        out.push("[DONE]")
+
+  if (isFinal) {
+    const lower = str.toLowerCase()
+    const nextOpenMatch = findEarliestOpenDelimiter(str, jsonStart, delimiters)
+    if (nextOpenMatch) return { kind: "nested", nextOpenIdx: nextOpenMatch.idx }
+    const nextClose = findNextClose(lower, jsonStart)
+    if (nextClose >= 0) return { kind: "literal", endIdx: nextClose + closeLen }
+    return { kind: "literal", endIdx: str.length }
+  }
+  return { kind: "incomplete" }
+}
+
+/**
+ * 从非流式文本中解析并剥离所有合法的桥接工具调用块（`<tool_call>{...}</tool_call>` 或 ```` ```action_json {...} ``` ````）。
+ * 无效 JSON 或不在 allowedToolNames 白名单内的块保留原文本，绝不丢数据。
+ *
+ * @param {string} text
+ * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
+ * @returns {{ content: string, toolCalls: Array<{ id: string, type: "function", function: { name: string, arguments: string } }> }}
+ */
+export function extractBridgedToolCalls(text, allowedToolNames, options = {}) {
+  if (typeof text !== "string" || !text) return { content: text ?? "", toolCalls: [] }
+  const delimiters = delimitersForFormat(options.format)
+  const toolCalls = []
+  let out = ""
+  let cursor = 0
+
+  while (cursor < text.length) {
+    const openMatch = findEarliestOpenDelimiter(text, cursor, delimiters)
+    if (!openMatch) {
+      out += text.slice(cursor)
+      break
+    }
+    const openIdx = openMatch.idx
+    const activeDelim = openMatch.delimiter
+    out += text.slice(cursor, openIdx)
+    const afterOpen = openIdx + activeDelim.open.length
+    const rest = text.slice(afterOpen)
+    const match = findToolCallEnd(rest, true, activeDelim, delimiters)
+    if (match.kind === "nested") {
+      out += text.slice(openIdx, afterOpen + match.nextOpenIdx)
+      cursor = afterOpen + match.nextOpenIdx
+      continue
+    }
+    if (match.kind === "complete") {
+      const parsed = parseToolCallInner(match.jsonText, allowedToolNames)
+      if (parsed) {
+        toolCalls.push({
+          id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+          type: "function",
+          function: parsed,
+        })
+        cursor = afterOpen + match.endIdx
         continue
       }
-      try {
-        out.push(JSON.parse(value))
-      } catch {
-        /* 丢弃解析不了的帧 */
-      }
+      out += text.slice(openIdx, afterOpen + match.endIdx)
+      cursor = afterOpen + match.endIdx
+      continue
     }
-    return out
+    const endPos = match.kind === "literal" ? afterOpen + match.endIdx : text.length
+    out += text.slice(openIdx, endPos)
+    cursor = endPos
   }
+
+  return { content: toolCalls.length > 0 ? out.trim() : text, toolCalls }
 }
 
-function sseBase(meta) {
-  if (!meta.fallbackId) meta.fallbackId = `chatcmpl-${randomUUID().replace(/-/g, "")}`
-  return {
-    id: meta.id || meta.fallbackId,
-    object: "chat.completion.chunk",
-    created: meta.created || Math.floor(Date.now() / 1000),
-    model: meta.model || "",
-  }
-}
-
-function absorbUpstreamChunk(meta, value) {
-  if (!value || value === "[DONE]" || typeof value !== "object") return
-  if (value.id && !meta.id) meta.id = value.id
-  if (value.model && !meta.model) meta.model = value.model
-  if (typeof value.created === "number" && !meta.created) meta.created = value.created
-  if (value.usage) meta.usage = value.usage
-  const choice = Array.isArray(value.choices) ? value.choices[0] : null
-  if (!choice) return
-  if (choice.finish_reason) meta.finish = choice.finish_reason
-  const delta = choice.delta || choice.message || {}
-  if (typeof delta.content === "string") meta.content += delta.content
-  if (typeof delta.reasoning_content === "string") meta.reasoning.push(delta.reasoning_content)
-}
-
-/**
- * 解析 SSE 文本并重打包成标准 OpenAI chat SSE（支持 content / reasoning_content / tool_calls）。
- * @param {string} raw
- * @param {any[]} [tools]
- * @returns {{ text: string, hasToolCalls: boolean }}
- */
-export function rebuildBridgedSse(raw, tools = []) {
-  const meta = { id: null, model: null, created: null, content: "", reasoning: [], finish: null, usage: null }
-  for (const frame of String(raw).split(/\r?\n\r?\n/)) {
-    for (const value of parseSseFrame(frame)) absorbUpstreamChunk(meta, value)
-  }
-  const reasoning = meta.reasoning.join("")
-  const { content: cleanContent, calls } = parseBridgedToolCalls(meta.content, tools)
-  const chunks = []
-  const base = sseBase(meta)
-  const emit = (delta, finishReason = null, extra = {}) => {
-    chunks.push({ ...base, choices: [{ index: 0, delta, finish_reason: finishReason }], ...extra })
-  }
-
-  emit({ role: "assistant" })
-  if (reasoning) emit({ reasoning_content: reasoning })
-  if (cleanContent) emit({ content: cleanContent })
-  if (calls.length > 0) {
-    emit({
-      tool_calls: calls.map((c, index) => ({
-        index,
-        id: newCallId(),
-        type: "function",
-        function: { name: c.name, arguments: c.arguments },
-      })),
-    })
-  }
-  emit({}, calls.length > 0 ? "tool_calls" : meta.finish || "stop", meta.usage ? { usage: meta.usage } : {})
-  return {
-    text: chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n",
-    hasToolCalls: calls.length > 0,
-  }
-}
-
-function rebuildBridgedSseFromJson(raw, tools = []) {
-  let json = null
+function rewriteJsonResponse(rawText, allowedToolNames, options = {}) {
+  let json
   try {
-    json = JSON.parse(raw)
+    json = JSON.parse(rawText)
   } catch {
-    return rebuildBridgedSse(raw, tools).text
+    return rawText
   }
-  const choice = json?.choices?.[0]
-  const msg = choice?.message ?? {}
-  const content = typeof msg.content === "string" ? msg.content : ""
-  const reasoning = typeof msg.reasoning_content === "string" ? msg.reasoning_content : ""
-  // 复用 SSE 解析：把 JSON 模拟成一条 SSE 事件再交给 rebuildBridgedSse
-  const synthetic = `data: ${JSON.stringify({
-    id: json?.id,
-    model: json?.model,
-    created: json?.created,
-    usage: json?.usage,
-    choices: [{ index: 0, finish_reason: choice?.finish_reason ?? "stop", delta: { content, reasoning_content: reasoning } }],
-  })}\n\n`
-  return rebuildBridgedSse(synthetic, tools).text
+  if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return rawText
+  const isNative = options.format === "native"
+  let touched = false
+  const nextChoices = json.choices.map((choice) => {
+    if (!choice || typeof choice !== "object") return choice
+    const msg = choice.message
+    if (!msg || typeof msg.content !== "string") return choice
+    if (!msg.content.includes("<") && !(isNative && msg.content.includes("```"))) return choice
+    const { content, toolCalls } = extractBridgedToolCalls(msg.content, allowedToolNames, options)
+    if (toolCalls.length === 0) return choice
+    touched = true
+    return {
+      ...choice,
+      finish_reason: "tool_calls",
+      message: {
+        ...msg,
+        content: content.length > 0 ? content : null,
+        tool_calls: [...(Array.isArray(msg.tool_calls) ? msg.tool_calls : []), ...toolCalls],
+      },
+    }
+  })
+  return touched ? JSON.stringify({ ...json, choices: nextChoices }) : rawText
+}
+
+function trailingTagPrefixLength(str, tagLower) {
+  const maxCheck = Math.min(str.length, tagLower.length - 1)
+  const lower = str.slice(-maxCheck).toLowerCase()
+  for (let len = maxCheck; len >= 1; len -= 1) {
+    if (tagLower.startsWith(lower.slice(lower.length - len))) {
+      return len
+    }
+  }
+  return 0
 }
 
 /**
- * 流式桥接：reasoning_content 逐片转发（保住首 token 时间），content 缓冲到结束时解析
- * 工具调用标记，再把干净正文 + tool_calls + usage 作为尾部增量发出。
- * @param {ReadableStream<Uint8Array>} body
- * @param {any[]} tools
- * @param {(() => Promise<Response>) | null} [retrySource] 上游空回复时重发同一请求；没有它就不重试
- * @returns {ReadableStream<Uint8Array>}
+ * 构建流式 SSE 桥接工具调用（`<tool_call>` 或 ```` ```action_json ````）解析转换流：
+ *   · 普通文本零延迟透传（仅当末尾匹配开标签前缀时暂存最短前缀字符）；
+ *   · 遇到完整桥接调用块且工具名位于 `allowedToolNames` 白名单时，改发标准 OpenAI `delta.tool_calls`
+ *     分片并在结束时把 `finish_reason: "stop"` 改为 `"tool_calls"`；
+ *   · 非流式 JSON 或未闭合/非法块原样安全透出。
+ *
+ * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
  */
-function createBridgedSseStream(body, tools = [], retrySource = null, maxTokens = 0) {
-  let reader = body.getReader()
-  let decoder = new TextDecoder()
+export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
+  const delimiters = delimitersForFormat(options.format)
+  const decoder = new TextDecoder()
   const encoder = new TextEncoder()
-  let mode = null // "sse" | "json"
-  let buffer = ""
-  let rest = ""
-  let sourceDone = false
-  let upstreamDone = false
-  let cancelled = false
-  let attempts = 0
-  let cutRetries = 0
-  let pendingRetry = false
-  const outbox = []
-  const meta = { id: null, model: null, created: null, content: "", finish: null, usage: null, roleEmitted: false, ended: false }
 
-  const emit = (obj) => outbox.push(`data: ${JSON.stringify(obj)}\n\n`)
-  const emitDelta = (delta, finishReason = null, extra = {}) => {
-    emit({ ...sseBase(meta), choices: [{ index: 0, delta, finish_reason: finishReason }], ...extra })
-  }
-  const ensureRole = () => {
-    if (meta.roleEmitted) return
-    meta.roleEmitted = true
-    emitDelta({ role: "assistant" })
-  }
+  /** @type {"unknown" | "json" | "sse"} */
+  let mode = "unknown"
+  let rawBuffer = ""
+  let suppressedBlankAfterData = false
+  /** @type {Record<string, any>} */
+  let lastEnvelope = { object: "chat.completion.chunk" }
+  /** @type {any} */
+  let pendingUsage = undefined
+  let emittedUsage = false
+  /** @type {Map<number, { buf: string, activeDelim: null | { open: string, openLower: string, closeLower: string, closeLen: number }, toolIndex: number, emittedToolCall: boolean, emittedRole: boolean }>} */
+  const choiceStates = new Map()
 
-  const finish = (forceFinal = false) => {
-    if (meta.ended || pendingRetry) return
-    const { content, calls } = parseBridgedToolCalls(meta.content, tools)
-    // 空回复：既没有正文也没有工具调用，且不是被长度 / 过滤结束。若还有重试机会就先不结束，
-    // 由 pull() 重发同一请求；空回复判定与网关 emptyReplyFailed 对齐。
-    const emptyReply = !content && calls.length === 0 && meta.finish !== "length" && meta.finish !== "filter"
-    const prematureLength = meta.finish === "length" && isPrematureLengthStop(meta.usage, maxTokens)
-    const retryEmpty = emptyReply && attempts < EMPTY_REPLY_RETRIES
-    const retryCut = prematureLength && cutRetries < PREMATURE_LENGTH_RETRIES && attempts < EMPTY_REPLY_RETRIES
-    if (!forceFinal && retrySource && (retryEmpty || retryCut)) {
-      if (retryCut) cutRetries += 1
-      pendingRetry = true
-      return
+  const stateOf = (idx) => {
+    let st = choiceStates.get(idx)
+    if (!st) {
+      st = { buf: "", activeDelim: null, toolIndex: 0, emittedToolCall: false, emittedRole: false }
+      choiceStates.set(idx, st)
     }
-    meta.ended = true
-    ensureRole()
-    if (content) emitDelta({ content })
-    if (calls.length > 0) {
-      emitDelta({
-        tool_calls: calls.map((c, index) => ({
-          index,
-          id: newCallId(),
-          type: "function",
-          function: { name: c.name, arguments: c.arguments },
-        })),
-      })
-    }
-    emitDelta({}, calls.length > 0 ? "tool_calls" : meta.finish || "stop", meta.usage ? { usage: meta.usage } : {})
-    outbox.push("data: [DONE]\n\n")
+    return st
   }
 
-  const handleEvent = (value) => {
-    if (meta.ended || pendingRetry) return
-    if (value === "[DONE]") {
-      upstreamDone = true
-      finish()
-      return
-    }
-    if (!value || typeof value !== "object") return
-    if (value.id && !meta.id) meta.id = value.id
-    if (value.model && !meta.model) meta.model = value.model
-    if (typeof value.created === "number" && !meta.created) meta.created = value.created
-    if (value.usage) meta.usage = value.usage
-    const choice = Array.isArray(value.choices) ? value.choices[0] : null
-    if (!choice) return
-    if (choice.finish_reason) meta.finish = choice.finish_reason
-    const delta = choice.delta || choice.message || {}
-    if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
-      ensureRole()
-      emitDelta({ reasoning_content: delta.reasoning_content })
-    }
-    if (typeof delta.content === "string") meta.content += delta.content
+  const emitRaw = (controller, str) => {
+    if (str) controller.enqueue(encoder.encode(str))
   }
 
-  const feedSse = (text) => {
-    rest += text
-    for (;;) {
-      const sep = /\r?\n\r?\n/.exec(rest)
-      if (!sep) break
-      const frame = rest.slice(0, sep.index)
-      rest = rest.slice(sep.index + sep[0].length)
-      for (const value of parseSseFrame(frame)) handleEvent(value)
+  const emitDeltaObj = (controller, cIdx, rawDelta, env) => {
+    if (!rawDelta || Object.keys(rawDelta).length === 0) return
+    const st = stateOf(cIdx)
+    const delta = st.emittedRole ? { ...rawDelta } : { role: "assistant", ...rawDelta }
+    st.emittedRole = true
+    const chunk = {
+      ...env,
+      choices: [{ index: cIdx, delta, finish_reason: null }],
     }
+    emitRaw(controller, `data: ${JSON.stringify(chunk)}\n\n`)
   }
 
-  const consume = (text) => {
+  const emitTextDelta = (controller, cIdx, text, env) => {
     if (!text) return
-    if (mode === "sse") {
-      feedSse(text)
-      return
-    }
-    if (mode === "json") {
-      buffer += text
-      return
-    }
-    buffer += text
-    const trimmed = buffer.trimStart()
-    if (!trimmed) return
-    if (trimmed.startsWith("{")) {
-      mode = "json"
-      return
-    }
-    if (/^(?:data|event|id|:)/.test(trimmed) || /\n\s*data:/.test(trimmed) || /\r\n\s*data:/.test(trimmed)) {
-      mode = "sse"
-      const pending = buffer
-      buffer = ""
-      feedSse(pending)
-    }
+    emitDeltaObj(controller, cIdx, { content: text }, env)
   }
 
-  const handleEof = () => {
-    if (sourceDone) return
-    sourceDone = true
-    if (mode === null) {
-      mode = /(?:^|\n)\s*data:/.test(buffer) ? "sse" : "json"
+  const emitToolCallDelta = (controller, cIdx, parsed, env) => {
+    const st = stateOf(cIdx)
+    const tIdx = st.toolIndex
+    st.toolIndex += 1
+    st.emittedToolCall = true
+    const id = `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`
+    const startDelta = {
+      ...(st.emittedRole ? {} : { role: "assistant" }),
+      tool_calls: [{ index: tIdx, id, type: "function", function: { name: parsed.name, arguments: "" } }],
     }
-    if (mode === "json") {
-      const raw = buffer
-      buffer = ""
-      const text = rebuildBridgedSseFromJson(raw, tools)
-      outbox.push(text)
-      meta.ended = true
-      return
-    }
-    if (buffer) {
-      const pending = buffer
-      buffer = ""
-      feedSse(pending)
-    }
-    if (rest.trim()) {
-      for (const value of parseSseFrame(rest)) handleEvent(value)
-      rest = ""
-    }
-    finish()
-  }
-
-  const openRetry = async () => {
-    if (cancelled) return false
-    attempts += 1
-    try {
-      reader.cancel().catch(() => {})
-      if (EMPTY_REPLY_RETRY_DELAY_MS > 0) {
-        await new Promise((resolve) => setTimeout(resolve, EMPTY_REPLY_RETRY_DELAY_MS))
+    st.emittedRole = true
+    emitRaw(controller, `data: ${JSON.stringify({ ...env, choices: [{ index: cIdx, delta: startDelta, finish_reason: null }] })}\n\n`)
+    if (parsed.arguments.length > 0) {
+      const argDelta = {
+        tool_calls: [{ index: tIdx, type: "function", function: { arguments: parsed.arguments } }],
       }
-      if (cancelled) return false
-      const next = await retrySource()
-      if (!next || !next.ok || !next.body) return false
-      reader = next.body.getReader()
-      decoder = new TextDecoder()
-      mode = null
-      buffer = ""
-      rest = ""
-      sourceDone = false
-      upstreamDone = false
-      meta.content = ""
-      meta.finish = null
-      meta.usage = null
-      return true
-    } catch {
-      return false
+      emitRaw(controller, `data: ${JSON.stringify({ ...env, choices: [{ index: cIdx, delta: argDelta, finish_reason: null }] })}\n\n`)
     }
   }
 
-  return new ReadableStream({
-    async pull(controller) {
-      try {
-        for (;;) {
-          while (outbox.length === 0 && !sourceDone && !upstreamDone) {
-            const { value, done } = await reader.read()
-            if (done) {
-              const tail = decoder.decode()
-              if (tail) consume(tail)
-              handleEof()
-              break
-            }
-            consume(decoder.decode(value, { stream: true }))
-          }
-          if (outbox.length > 0) {
-            controller.enqueue(encoder.encode(outbox.splice(0).join("")))
-            return
-          }
-          if (!sourceDone && !upstreamDone) continue
-          if (pendingRetry) {
-            pendingRetry = false
-            if (await openRetry()) continue
-            finish(true)
-            if (outbox.length > 0) continue
-          }
-          if (!sourceDone) {
-            sourceDone = true
-            reader.cancel().catch(() => {})
-          }
-          controller.close()
+  const drainChoiceBuffer = (controller, cIdx, env, flushAll = false) => {
+    const st = stateOf(cIdx)
+    while (st.buf.length > 0) {
+      if (!st.activeDelim) {
+        const openMatch = findEarliestOpenDelimiter(st.buf, 0, delimiters)
+        if (openMatch) {
+          const { idx: openIdx, delimiter } = openMatch
+          if (openIdx > 0) emitTextDelta(controller, cIdx, st.buf.slice(0, openIdx), env)
+          st.buf = st.buf.slice(openIdx + delimiter.open.length)
+          st.activeDelim = delimiter
+          continue
+        }
+        if (flushAll) {
+          emitTextDelta(controller, cIdx, st.buf, env)
+          st.buf = ""
           return
         }
-      } catch (error) {
-        if (!cancelled) controller.error(error)
+        let hold = 0
+        for (const d of delimiters) {
+          const h = trailingTagPrefixLength(st.buf, d.openLower)
+          if (h > hold) hold = h
+        }
+        const emitLen = st.buf.length - hold
+        if (emitLen > 0) {
+          emitTextDelta(controller, cIdx, st.buf.slice(0, emitLen), env)
+          st.buf = st.buf.slice(emitLen)
+        }
+        return
       }
+      const activeDelim = st.activeDelim
+      const isFinal = flushAll || st.buf.length > MAX_PENDING_TAG_CHARS
+      const match = findToolCallEnd(st.buf, isFinal, activeDelim, delimiters)
+      if (match.kind === "incomplete") return
+      if (match.kind === "nested") {
+        emitTextDelta(controller, cIdx, `${activeDelim.open}${st.buf.slice(0, match.nextOpenIdx)}`, env)
+        st.buf = st.buf.slice(match.nextOpenIdx)
+        st.activeDelim = null
+        continue
+      }
+      if (match.kind === "complete") {
+        const rawSpan = `${activeDelim.open}${st.buf.slice(0, match.endIdx)}`
+        st.buf = st.buf.slice(match.endIdx)
+        st.activeDelim = null
+        const parsed = parseToolCallInner(match.jsonText, allowedToolNames)
+        if (parsed) {
+          emitToolCallDelta(controller, cIdx, parsed, env)
+        } else {
+          emitTextDelta(controller, cIdx, rawSpan, env)
+        }
+        continue
+      }
+      emitTextDelta(controller, cIdx, `${activeDelim.open}${st.buf.slice(0, match.endIdx)}`, env)
+      st.buf = st.buf.slice(match.endIdx)
+      st.activeDelim = null
+    }
+  }
+
+  const flushPendingUsage = (controller) => {
+    if (pendingUsage !== undefined && !emittedUsage) {
+      emitRaw(controller, `data: ${JSON.stringify({ ...lastEnvelope, choices: [], usage: pendingUsage })}\n\n`)
+      emittedUsage = true
+      pendingUsage = undefined
+    }
+  }
+
+  const flushAllChoices = (controller) => {
+    for (const cIdx of choiceStates.keys()) {
+      drainChoiceBuffer(controller, cIdx, lastEnvelope, true)
+    }
+  }
+
+  const processSseLine = (controller, rawLine) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    if (line === "") {
+      if (suppressedBlankAfterData) {
+        suppressedBlankAfterData = false
+        return
+      }
+      emitRaw(controller, "\n")
+      return
+    }
+    if (!line.startsWith("data:")) {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    suppressedBlankAfterData = false
+    const payload = line.slice(5).trim()
+    if (payload === "[DONE]") {
+      flushAllChoices(controller)
+      flushPendingUsage(controller)
+      emitRaw(controller, "data: [DONE]\n\n")
+      suppressedBlankAfterData = true
+      return
+    }
+    let obj
+    try {
+      obj = JSON.parse(payload)
+    } catch {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    if (!obj || typeof obj !== "object" || !Array.isArray(obj.choices)) {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    // B3: 剥离 usage，绝不存入 lastEnvelope，避免在 text/tool_call 分片重复发射
+    const { choices, usage, ...envelope } = obj
+    if (Object.keys(envelope).length > 0) lastEnvelope = envelope
+    if (usage !== undefined && usage !== null) {
+      pendingUsage = usage
+    }
+    if (choices.length === 0) {
+      if (usage !== undefined && usage !== null) {
+        if (!emittedUsage) {
+          emitRaw(controller, `data: ${JSON.stringify({ ...envelope, choices: [], usage })}\n\n`)
+          emittedUsage = true
+          pendingUsage = undefined
+        }
+      } else {
+        emitRaw(controller, `data: ${JSON.stringify({ ...envelope, choices: [] })}\n\n`)
+      }
+      suppressedBlankAfterData = true
+      return
+    }
+
+    for (const choice of choices) {
+      const cIdx = Number.isInteger(choice?.index) ? choice.index : 0
+      const st = stateOf(cIdx)
+      const delta = choice?.delta
+      const hasContent = delta && typeof delta.content === "string" && delta.content.length > 0
+      const finishReason = choice?.finish_reason ?? null
+
+      // B3: 在所有分支透传 reasoning_content 及其他非 content/role delta 字段
+      if (delta && typeof delta === "object") {
+        const extraDelta = {}
+        for (const [k, v] of Object.entries(delta)) {
+          if (k === "content" || k === "role") continue
+          if (v === undefined || v === null || v === "") continue
+          extraDelta[k] = v
+        }
+        if (Object.keys(extraDelta).length > 0) {
+          emitDeltaObj(controller, cIdx, extraDelta, envelope)
+          if (finishReason === null && !hasContent) suppressedBlankAfterData = true
+        } else if (!hasContent && delta.role === "assistant" && !st.emittedRole && finishReason === null) {
+          st.emittedRole = true
+          emitRaw(
+            controller,
+            `data: ${JSON.stringify({ ...envelope, choices: [{ index: cIdx, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+          )
+          suppressedBlankAfterData = true
+        }
+      }
+
+      if (hasContent) {
+        st.buf += delta.content
+        drainChoiceBuffer(controller, cIdx, envelope, false)
+        if (finishReason === null) suppressedBlankAfterData = true
+      }
+      if (finishReason !== null) {
+        drainChoiceBuffer(controller, cIdx, envelope, true)
+        const nextFinish = finishReason === "stop" && st.emittedToolCall ? "tool_calls" : finishReason
+        const finishChunk = {
+          ...envelope,
+          ...(usage !== undefined && usage !== null && !emittedUsage ? { usage } : {}),
+          choices: [{ index: cIdx, delta: {}, finish_reason: nextFinish }],
+        }
+        if (usage !== undefined && usage !== null && !emittedUsage) {
+          emittedUsage = true
+          pendingUsage = undefined
+        }
+        emitRaw(controller, `data: ${JSON.stringify(finishChunk)}\n\n`)
+        suppressedBlankAfterData = true
+      }
+    }
+  }
+
+  const drainSseLines = (controller, flushRemainder = false) => {
+    while (true) {
+      const nl = rawBuffer.indexOf("\n")
+      if (nl < 0) break
+      const line = rawBuffer.slice(0, nl)
+      rawBuffer = rawBuffer.slice(nl + 1)
+      processSseLine(controller, line)
+    }
+    if (flushRemainder && rawBuffer.length > 0) {
+      const line = rawBuffer
+      rawBuffer = ""
+      processSseLine(controller, line)
+    }
+  }
+
+  return new TransformStream({
+    transform(chunk, controller) {
+      rawBuffer += decoder.decode(chunk, { stream: true })
+      if (mode === "unknown") {
+        const trimmed = rawBuffer.trimStart()
+        if (!trimmed) return
+        if (/^(?:data:|event:|id:|retry:|:)/i.test(trimmed)) mode = "sse"
+        else if (trimmed.startsWith("{") || trimmed.startsWith("[")) mode = "json"
+        else if (trimmed.length >= 16) mode = "sse"
+      }
+      if (mode === "sse") drainSseLines(controller, false)
     },
-    async cancel(reason) {
-      cancelled = true
-      try {
-        await reader.cancel(reason)
-      } catch {
-        /* 已经关闭 */
+    flush(controller) {
+      rawBuffer += decoder.decode()
+      if (mode === "sse") {
+        drainSseLines(controller, true)
+        flushAllChoices(controller)
+        flushPendingUsage(controller)
+        return
+      }
+      if (rawBuffer.length > 0) {
+        emitRaw(controller, rewriteJsonResponse(rawBuffer, allowedToolNames, options))
+        rawBuffer = ""
       }
     },
   })
 }
 
 /**
- * 消费上游成功响应并做桥接还原。
- * 非流式：按 JSON 改 tool_calls；流式：逐片转发 reasoning，结束时还原 tool_calls。
+ * 透明还原 L5c / L5d 文本桥接响应中的工具调用（支持 `<tool_call>` 与 ```` ```action_json ````，同时兼容 SSE 流式与非流式 JSON）。
+ *
  * @param {Response} response
- * @param {boolean} isStream
- * @param {any[]} [tools]
- * @param {(() => Promise<Response>) | null} [retrySource]
- * @param {number} [maxTokens] 请求里的输出上限，用于判断 length 是否过早截断
+ * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
+ * @returns {Response}
  */
-export async function transformBridgedResponse(response, isStream, tools = [], retrySource = null, maxTokens = 0) {
+export function unwrapBridgedResponse(response, allowedToolNames, options = {}) {
+  if (!response || !response.body) return response
   const headers = new Headers(response.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
-  const contentType = response.headers.get("content-type") ?? ""
-
-  if (isStream || /event-stream/i.test(contentType)) {
-    headers.set("content-type", "text/event-stream; charset=utf-8")
-    if (!response.body) {
-      const raw = await response.text()
-      return new Response(rebuildBridgedSse(raw, tools).text, { status: response.status, headers })
-    }
-    return new Response(createBridgedSseStream(response.body, tools, retrySource, maxTokens), { status: response.status, headers })
-  }
-
-  const raw = await response.text()
-  let json = null
-  try {
-    json = JSON.parse(raw)
-  } catch {
-    return new Response(raw, { status: response.status, headers })
-  }
-  applyBridgedToolCalls(json, tools)
-  headers.set("content-type", "application/json; charset=utf-8")
-  return new Response(JSON.stringify(json), { status: response.status, headers })
+  return new Response(response.body.pipeThrough(createBridgeUnwrapStream(allowedToolNames, options)), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
 }

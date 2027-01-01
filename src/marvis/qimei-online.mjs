@@ -78,8 +78,38 @@ export function macForOpenid(openid) {
   return mac.toString("hex")
 }
 
-/** 只读缓存（不发网络请求）。没有返回空串。 */
-export function qimei36OnlineSync(openid) {
+/**
+ * 由**设备 guid** 确定性派生 MAC。
+ *
+ * ⚠ 用 guid 而不是 openid 派生：换一台设备（换 guid）就换一个新 MAC、
+ *   换一个新 qimei36 —— 这样「guid + qimei36」这一对是**这台设备自己注册出来的**，
+ *   不会和别的 guid 共用同一个 qimei36（上游按这一对认设备，共用就判指纹异常）。
+ *
+ * @param {string} guid
+ * @returns {string} 12 位小写 hex
+ */
+export function macForGuid(guid) {
+  const digest = createHash("sha256").update("marvis-local-mac:guid:" + String(guid || "")).digest()
+  const mac = Buffer.from(digest.subarray(0, 6))
+  mac[0] = (mac[0] & 0xfe) | 0x02
+  return mac.toString("hex")
+}
+
+/**
+ * 只读缓存（不发网络请求）。没有返回空串。
+ *
+ * ⚠ 给了 `guid` 就**只认 guid 键**：另一个设备注册出来的 qimei36 与本账号的 guid
+ *   不是一对，拿来用会判设备指纹异常（4100404）。
+ *
+ * @param {string} openid 旧版遗留键（没有 guid 时才用）
+ * @param {string} [guid] 本账号这台设备的 guid
+ */
+export function qimei36OnlineSync(openid, guid) {
+  const g = String(guid ?? "").trim()
+  if (g) {
+    const v = loadCache()["guid:" + g.toLowerCase()]?.qimei36
+    return typeof v === "string" && QIMEI36_RE.test(v) ? v : ""
+  }
   const id = String(openid || "")
   if (!id) return ""
   const v = loadCache()[id]?.qimei36
@@ -96,10 +126,11 @@ const inflight = new Map()
  * @param {string} openid
  * @returns {Promise<string>}
  */
-export async function ensureQimei36Online(openid) {
-  const id = String(openid || "")
+export async function ensureQimei36Online(openid, guid) {
+  const g = String(guid ?? "").trim()
+  const id = g ? "guid:" + g.toLowerCase() : String(openid || "")
   if (!id) return ""
-  const hit = qimei36OnlineSync(id)
+  const hit = qimei36OnlineSync(openid, guid)
   if (hit) return hit
   if (!qimeiConfig()) return ""
   // MARVIS_QIMEI36_ONLINE=0：完全不联网（单元测试里关掉，否则没有本地指纹的机器
@@ -111,21 +142,25 @@ export async function ensureQimei36Online(openid) {
   const last = failedAt.get(id)
   if (last && Date.now() - last < RETRY_MS) return ""
   if (inflight.has(id)) return inflight.get(id) // 并发请求共用一次申请
-  const p = requestQimei36(id).finally(() => inflight.delete(id))
+  const p = requestQimei36(openid, guid).finally(() => inflight.delete(id))
   inflight.set(id, p)
   return p
 }
 
-async function requestQimei36(id) {
+async function requestQimei36(openid, guid) {
+  const g = String(guid ?? "").trim()
+  const id = g ? "guid:" + g.toLowerCase() : String(openid || "")
   try {
-    const mac = macForOpenid(id)
-    const r = await generateQimei(mac, qimeiConfig())
+    // ⚠ MAC 与 guid 一一对应：换设备就换 MAC（不复用别的设备的 qimei36）
+    const mac = g ? macForGuid(g) : macForOpenid(String(openid || ""))
+    // ⚠ 注册时上报的 guid 必须与请求头 Ual-Access-Guid **逐字一致**
+    const r = await generateQimei(mac, qimeiConfig(), g ? { guid: g } : {})
     const q = String(r?.qimei36 || "").trim()
     if (!QIMEI36_RE.test(q)) {
       failedAt.set(id, Date.now())
       return ""
     }
-    loadCache()[id] = { mac, qimei36: q, at: Date.now() }
+    loadCache()[id] = { mac, ...(g ? { guid: g } : {}), qimei36: q, at: Date.now() }
     saveCache()
     failedAt.delete(id)
     return q

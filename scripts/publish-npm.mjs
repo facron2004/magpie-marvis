@@ -13,7 +13,9 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync, writeFileSync } from "node:fs"
 
-const PUBLISH_AS = "magpie-marvis"
+// 必须与 package.json.name 一致：0.3.0 起包名是带 scope 的 @jixing475/magpie-marvis，
+// 旧值 "magpie-marvis" 会把新版本发到另一个（未加 scope 的）包上。
+const PUBLISH_AS = "@jixing475/magpie-marvis"
 const file = new URL("../package.json", import.meta.url)
 const original = readFileSync(file, "utf8")
 const pkg = JSON.parse(original)

@@ -30,7 +30,7 @@ test("端到端：非流式 + 系统提示词 + 思考可见", { skip: !ready &&
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      model: "deepseek-v4.1-flash-external",
+      model: "deepseek-v4-pro-external",
       messages: [
         { role: "system", content: "你是一只猫，所有回答都以「喵」结尾。" },
         { role: "user", content: "1+1等于几？" },
@@ -55,7 +55,7 @@ test("端到端：流式 SSE + 思考 delta", { skip: !ready && "未设置凭据
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      model: "deepseek-v4.1-flash-external",
+      model: "deepseek-v4-pro-external",
       messages: [{ role: "user", content: "数到3" }],
       stream: true,
       stream_options: { include_usage: true },

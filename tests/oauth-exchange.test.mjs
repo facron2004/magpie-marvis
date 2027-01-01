@@ -1,6 +1,3 @@
-// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
-// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
-process.env.MARVIS_QIMEI36_ONLINE = "0"
 // tests/oauth-exchange.test.mjs —— OAuth code 换取的形状锁
 //
 // 把已实测的事实写死成测试，改代码时会被拦住：

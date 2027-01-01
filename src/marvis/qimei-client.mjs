@@ -69,15 +69,33 @@ function buildDevice(config, mac, guid) {
   return device
 }
 
+/**
+ * 注册时上报的设备 guid。
+ *
+ * ⚠⚠ 必须与请求头 `Ual-Access-Guid` **逐字一致**：上游按「guid + qimei36」认设备，
+ *   两边对不上就判设备指纹异常（403 4100404）。
+ *   官方 Beacon SDK 注册时上报的是本机 svid（与请求头同一个）；
+ *   这里的历史行为是 MAC 派生值 —— 与请求头对不上，所以反代会被风控。
+ *
+ * @param {string} macHex
+ * @param {string} [override] 本账号这台设备的 guid
+ * @returns {string}
+ */
+function deviceGuidOf(macHex, override) {
+  const g = String(override ?? "").trim()
+  if (g) return g
+  return createHash("md5")
+    .update("qimei-experimental-mac-v1:" + macHex, "ascii")
+    .digest("hex")
+    .toUpperCase()
+}
+
 export async function generateQimei(mac, config, opts = {}) {
   validateConfig(config)
 
   const macHex = normalizeMac(mac)
 
-  const guid = createHash("md5")
-    .update("qimei-experimental-mac-v1:" + macHex, "ascii")
-    .digest("hex")
-    .toUpperCase()
+  const guid = deviceGuidOf(macHex, opts.guid)
 
   const nowNs = BigInt(Date.now()) * 1000000n + (process.hrtime.bigint() % 1000000n)
   const timestampMs = Number(nowNs / 1000000n)
@@ -137,10 +155,7 @@ export function generateQimeiSync(mac, config, opts = {}) {
   validateConfig(config)
   const macHex = normalizeMac(mac)
 
-  const guid = createHash("md5")
-    .update("qimei-experimental-mac-v1:" + macHex, "ascii")
-    .digest("hex")
-    .toUpperCase()
+  const guid = deviceGuidOf(macHex, opts.guid)
 
   const nowNs = BigInt(Date.now()) * 1000000n + (process.hrtime.bigint() % 1000000n)
   const timestampMs = Number(nowNs / 1000000n)

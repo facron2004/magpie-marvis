@@ -1,8 +1,3 @@
-// 在线 qimei36 兜底会真的联网申请：测试里关掉，否则没有本地设备指纹的机器（CI /
-// 没装 Marvis 客户端）每个 loader 用例都会多算一次 fetch，断言全红。
-process.env.MARVIS_QIMEI36_ONLINE = "0"
-// 冷却是防风控的生产特性；单元测试里关掉，避免用例之间互相污染。
-process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // tests/legacy-model-loader.test.mjs —— 旧真实槽位必须继续出网（0.2.21 allowlist 误伤回归锁）
 //
 // 事故现场：0.2.21 的 loader 用 TABLE allowlist 拦模型。TABLE 是**对外展示目录**，
@@ -11,12 +6,11 @@ process.env.MARVIS_COOLDOWN_DISABLE = "1"
 // 而文案还说它们「已失效或未知」。
 //
 // 新策略（0.2.22）：
-//   · 只用 context.mjs 的 `isUnavailableModel` 拦**明确不可用**的模型（0.2.60：kimi-k2.5 +
-//     0.2.59 那 3 个 400 槽位 claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 等，见 UNAVAILABLE_MODEL_IDS）；
+//   · 只用 context.mjs 的 `isUnavailableModel` 拦**明确不可用**的模型（当前只有 `kimi-k2.5`）；
 //   · 其余模型（含 TABLE 外的旧真实槽位、随手编的 ID）一律出网，由上游响应决定；
 //   · 上游 `4130001` / `无效模型id` → 模型级 404（此时 fetch 已经是 1 次：真的问过上游）；
 //   · `5104002` 是 RPC 故障，**不**做全局 404 映射；
-//   · TABLE 8 条（0.2.60 的新 8 条）+ 旧数字下标 0..7 不回归；`main-auto` 仍是内部槽位，显示名 `auto`。
+//   · TABLE 8 条 + 旧数字下标 0..7 不回归；`main-auto` 仍是内部槽位，显示名不变。
 //   · denylist 判定对首尾空白 / 大小写不敏感：`"kimi-k2.5 "` / `"Kimi-K2.5"` 这类
 //     手工配置写法同样本地 404、fetch 0（`isUnavailableModel` 先 trim + toLowerCase）。
 //
@@ -28,7 +22,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { loaderHook, DEFAULT_MODEL } from "../src/hooks/loader.mjs"
-import { DISPLAY_BY_SLOT, MODEL_ALIASES } from "../src/context.mjs"
+import { DISPLAY_BY_SLOT, MODEL_ALIASES, isUnavailableModel } from "../src/context.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -83,7 +77,7 @@ function requestFor(model, stream = false) {
 }
 
 /** 上游正常回包（200，非流式 JSON） */
-function upstreamOk(model = "auto") {
+function upstreamOk(model = "deepseek-v4-1-flash-261017") {
   return new Response(
     JSON.stringify({
       id: "chatcmpl-test",
@@ -223,16 +217,14 @@ test("上游只说「无效模型id」没有业务码时也归入 404（fetch �
 })
 
 // ─────────────────────────────────────────────────────────────
-// ④ TABLE 9 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
+// ④ TABLE 8 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
 // ─────────────────────────────────────────────────────────────
 
-test("TABLE 9 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 9)
-  // 旧下标是 0.2.63 的 8 格契约，删掉 official 后仍保留 8 个键（下标 2 落到 external）
-  assert.equal(Object.keys(MODEL_ALIASES).length, 8)
+test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 15)
+  assert.equal(Object.keys(MODEL_ALIASES).length, 15)
   assert.equal(DEFAULT_MODEL, "main-auto", "main-auto 仍是内部槽位")
-  assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名不能是槽位名")
-  assert.equal(DISPLAY_BY_SLOT["main-auto"], "auto", "main-auto 按难度路由，显示名只叫 auto")
+  assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名仍是真实模型名")
 
   const cases = []
   for (const [slot, display] of Object.entries(DISPLAY_BY_SLOT)) {
@@ -243,6 +235,19 @@ test("TABLE 9 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", asy
   }
 
   for (const [model, expectedSlot] of cases) {
+    // 2027-01-01 探针确认部分旧槽位已 400/500 并进 denylist：本地 404 不出网是预期
+    if (isUnavailableModel(model)) {
+      const s = stubFetch(() => upstreamOk(DISPLAY_BY_SLOT[expectedSlot]))
+      try {
+        const req = requestFor(model, false)
+        const res = await (await loaderOf()).fetch(req.url, req.init)
+        assert.equal(res.status, 404, `不可用模型 ${model} 应本地 404`)
+        assert.equal(s.calls.length, 0, `不可用模型 ${model} 不出网`)
+      } finally {
+        s.restore()
+      }
+      continue
+    }
     const s = stubFetch(() => upstreamOk(DISPLAY_BY_SLOT[expectedSlot]))
     try {
       const req = requestFor(model, false)

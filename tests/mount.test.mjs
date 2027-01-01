@@ -63,7 +63,7 @@ test("config() 未登录也声明了模型，且 modalities 是数组、tool_cal
   await plugin.config(cfg)
   const models = cfg.provider?.[_internal.PROVIDER]?.models
   assert.ok(models && Object.keys(models).length > 0, "config.models 不能为空（铁律 1）")
-  assert.equal(models["auto"]?.id, "auto", "config.models 必须以真实模型名为键")
+  assert.equal(models["deepseek-v4-1-flash-261017"]?.id, "deepseek-v4-1-flash-261017", "config.models 必须以真实模型名为键")
 
   for (const m of Object.values(models)) {
     assert.equal(typeof m.id, "string")
@@ -190,26 +190,18 @@ test("refresh 走串行锁（成对轮换的 token 不能被并发打掉）", ()
   assert.match(source, /metadata: \{ \.\.\.meta/)
 })
 
-test("native 目录若存在则出票文件必须齐全（缺一个就静默返回 null）", () => {
-  // ⚠ 这些二进制是**可选增强**，不随仓库分发（平台相关、体积大）。
-  //   2026-12-18 起默认出票是纯 JS 本地签（src/marvis/local-uskey.mjs），
-  //   native/ 里的 DLL 只是回退路径（MARVIS_USKEY_LOCAL=0 才用），没装也能正常跑。
-  //   目录里没有任何二进制时直接跳过 —— 不能因为没装它就判测试失败。
-  //
-  // 出票有两条等价通道，二选一即可：
-  //   ① beacon_napi.node（Node 插件版客户端带的那套）
-  //   ② beacon_shim.dll + beacon_wrapper.dll（官方 Windows 客户端只有 DLL，靠 C 桥调用）
-  // 两种都需要 qimei.dll / beacon_sdk.dll 作为兄弟依赖。
+test("native 目录若放了 DLL，出票入口必须齐全", () => {
+  // 二进制不随仓库分发。目录里只有桥源码时跳过；放了 DLL 就必须有桥或 napi。
   const dir = fileURLToPath(new URL("../native", import.meta.url))
   if (!existsSync(dir)) return
-  const binaries = ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll", "beacon_napi.node", "beacon_shim.dll"]
-  if (!binaries.some((f) => existsSync(join(dir, f)))) return // 只有源码 / 没有装 DLL：可选增强未安装
+  const hasDll = ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"].some((f) => existsSync(join(dir, f)))
+  if (!hasDll) return
   for (const f of ["qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"]) {
-    assert.ok(existsSync(join(dir, f)), `native/${f} 必须齐全（else getUskey() 静默返回 null）`)
+    assert.ok(existsSync(join(dir, f)), `native/${f} 必须齐全`)
   }
   assert.ok(
     existsSync(join(dir, "beacon_napi.node")) || existsSync(join(dir, "beacon_shim.dll")),
-    "native/ 至少要有 beacon_napi.node 或 beacon_shim.dll 之一（出票入口）",
+    "native/ 至少要有 beacon_napi.node 或 beacon_shim.dll",
   )
 })
 
@@ -222,11 +214,11 @@ test("config() 合并：用户改过的值优先，插件只补缺", async () =>
   const user = Object.fromEntries(
     Object.entries(defaults)
       .filter(([id]) => id !== "HY-Vision-2.0-instruct")
-      .map(([id, m]) => [id, id === "auto" ? { ...m, limit: { ...m.limit, context: 2_000_000 } } : m]),
+      .map(([id, m]) => [id, id === "deepseek-v4-1-flash-261017" ? { ...m, limit: { ...m.limit, context: 2_000_000 } } : m]),
   )
 
   const merged = mergeModels(defaults, user)
-  const main = merged["auto"]
+  const main = merged["deepseek-v4-1-flash-261017"]
 
   assert.equal(main.limit.context, 2_000_000, "用户设的 2M 必须保留")
   assert.equal(typeof main.limit.output, "number", "用户没改的 output 不能被吃掉")
@@ -260,8 +252,8 @@ test("config() 已有 provider 时不重置用户配置", async () => {
   const p = cfg.provider.marvis
   assert.equal(p.name, "我改的名字", "provider 名不能被我覆盖")
   assert.equal(p.api, "https://custom.example.com/v1", "api 不能被我覆盖")
-  assert.equal(p.models["auto"].limit.context, 2_000_000, "上下文不能被我覆盖")
-  assert.equal(p.models["auto"].name, "我的 V4.1 Flash")
-  assert.equal(p.models["auto"].id, "auto")
-  assert.equal(p.models["auto"].apiId, "main-auto", "apiId 保留上游槽位名")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].limit.context, 2_000_000, "上下文不能被我覆盖")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].name, "我的 V4.1 Flash")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].id, "deepseek-v4-1-flash-261017")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].apiId, "main-auto", "apiId 保留上游槽位名")
 })

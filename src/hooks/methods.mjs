@@ -26,7 +26,7 @@
 import { PROVIDER, LOGIN_TYPE } from "../context.mjs"
 import { authorizeUrl, parseCallback, deviceGuid, pastedInputOf, stateOf, extractCode } from "../marvis/login.mjs"
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../marvis/device.mjs"
-import { sdkDeviceGuid } from "../marvis/fingerprint.mjs"
+import { ensureQimei36Online } from "../marvis/qimei-online.mjs"
 import { openIsolatedLogin, findBrowser } from "../marvis/browser.mjs"
 import { resolveAccount } from "../account-name.mjs"
 import { importFromDesktop, desktopAvailable } from "../marvis/desktop.mjs"
@@ -124,12 +124,7 @@ function oauthLogin(loginType, label, instructions) {  return {
     type: "oauth",
     label,
     async authorize() {
-      // ⚠ 用**插件自己的**虚拟设备 guid（随机生成，随账号存进 metadata），
-      //   **不要**用官方客户端的 SDK 设备 guid：
-      //   ① 同一台设备只保留一个有效登录态 —— 官方客户端一登录，反代会话立刻被顶掉
-      //      （2027-01-01 实测：客户端 21:25 登录后，反代 401 登录态过期，续期 -107）；
-      //   ② 风控也按设备判 —— 共用设备时，客户端的用量会把反代一起拖进风控窗口。
-      //   设备成对自洽即可：会话绑这个 guid，票据绑虚拟 qimei36（见 fingerprint.mjs 的 openid 模式）。
+      // ⚠ 每个账号一个独立 guid，而不是共用本机 svid —— 否则新号登录会把旧号顶掉
       const guid = newDeviceGuid()
       const url = authorizeUrl(loginType, guid)
       // 用 QQ/微信 回传的 state 关联这次登录与 guid（WX 的 state 本身就是 guid）
@@ -182,6 +177,13 @@ function oauthLogin(loginType, label, instructions) {  return {
             // -109 = 参数检查没过（不该再出现；出现就是真 bug，别让用户误以为是 code 过期）
             const paramHint = /-109|RC_PARAMS_INVALID/.test(msg) ? PARAM_HINT : ""
             throw new Error(msg + paramHint + (intercepted ? "" : NOT_INTERCEPTED_HINT))
+          }
+          // ⚠ 这台虚拟设备的 qimei36 在**登录时**注册一次（请求热路径只读缓存，不联网）：
+          //   上游按「guid + qimei36」这一对认设备，两者必须来自同一台设备。
+          try {
+            await ensureQimei36Online(String(acct.openid ?? ""), virtualGuid)
+          } catch {
+            /* 申请不到就让首次请求走官方 SDK / C 桥 */
           }
           return authOf({ ...acct, guid: virtualGuid, loginType: acct.loginType ?? LOGIN_TYPE[loginType] ?? "1" })
         },
@@ -240,12 +242,110 @@ function manualPasteLogin(loginType, label, instructions) {
           }
           try {
             const acct = await withProfile(await parseCallback(pasted, "", { loginType, guid }), loginType)
+            // ⚠ 同上：登录时把这台设备的 qimei36 注册好（热路径只读缓存）
+            try {
+              await ensureQimei36Online(String(acct.openid ?? ""), guid)
+            } catch {
+              /* 申请不到就让首次请求走官方 SDK / C 桥 */
+            }
             return authOf({ ...acct, guid, loginType: acct.loginType ?? LOGIN_TYPE[loginType] ?? "1" })
           } catch (err) {
             // 换取失败（网络/上游抖动/上游临时错误）：把 state→guid 放回去，允许同一条回调地址重试
             pendingManual.remember(state, guid)
             throw err
           }
+        },
+      }
+    },
+  }
+}
+
+/**
+ * 直接粘贴已有 token 的登录入口。
+ *
+ * 为什么需要它：macOS 上「从本机导入」要读 Keychain，而 macOS 每换一个新进程
+ * 就会弹一次授权框。magpie 的登录是一次性 CLI 命令，弹窗还没点命令就超时了
+ * （`spawnSync security ETIMEDOUT`）。所以给一条不碰 Keychain 的路：
+ * 用户在终端里自己取 token（那里弹窗能点掉），再把结果贴进来。
+ *
+ * 输入格式：`openid:accesstoken:guid`，或者直接贴 JSON。
+ *   · openid     28 位左右，`oAN1...` 开头（微信）
+ *   · accesstoken 30 位左右，`mv_` 开头
+ *   · guid       **36 位** qimei36 全值；给 32 位会 401 4100403
+ */
+function manualTokenLogin() {
+  return {
+    type: "oauth",
+    label: "粘贴 token（macOS 无 Keychain 授权时用）",
+    async authorize() {
+      return {
+        // ⚠ 必须 opened: true + method: "auto"，否则 magpie 会去开这个空 url
+        url: "",
+        opened: true,
+        method: "auto",
+        instructions:
+          "在终端里取 token 后粘贴到这里，格式 `openid:accesstoken:guid`。\n" +
+          "macOS 取法：`security find-generic-password -s 'Marvis Safe Storage' -w` 拿到密钥，\n" +
+          "或直接跑项目里的 `marvis-token.sh status` 查看当前值。\n" +
+          "guid 必须是 **36 位** qimei36 全值，不是前 32 位。",
+        async callback(a, b) {
+          const raw = pastedInputOf(a, b).trim()
+          if (!raw) throw new Error("没有收到内容：请粘贴 `openid:accesstoken:guid`。")
+
+          let openid = ""
+          let accessToken = ""
+          let guid = ""
+          let refreshToken = ""
+          let loginType = "2"
+          let expiresAt = 0
+
+          if (raw.startsWith("{")) {
+            // JSON 形态：接受本项目 / marvis-proxy 导出的形状
+            let o
+            try {
+              o = JSON.parse(raw)
+            } catch (e) {
+              throw new Error(`JSON 解析失败：${e.message}`)
+            }
+            openid = String(o.openid ?? o.open_id ?? "")
+            accessToken = String(o.accesstoken ?? o.access_token ?? o.accessToken ?? "")
+            refreshToken = String(o.refreshtoken ?? o.refresh_token ?? o.refreshToken ?? "")
+            guid = String(o.guid ?? o.qimei36 ?? "")
+            loginType = String(o.logintype ?? o.loginType ?? "2").toUpperCase() === "WX" ? "2" : "1"
+            const exp = Number(o.access_token_expire_time ?? 0)
+            if (exp) expiresAt = exp > 1e12 ? exp : exp * 1000
+          } else {
+            // 冒号分隔：openid:accesstoken:guid[:refreshtoken]
+            const parts = raw.split(/[:\s]+/).filter(Boolean)
+            if (parts.length < 3) {
+              throw new Error(
+                "格式不对：需要 `openid:accesstoken:guid` 三段（guid 是 36 位 qimei36）。",
+              )
+            }
+            ;[openid, accessToken, guid] = parts
+            refreshToken = parts[3] ?? ""
+            loginType = /^o[A-Za-z0-9]{20,}$/.test(openid) ? "2" : "1"
+          }
+
+          if (!openid || !accessToken) {
+            throw new Error("缺 openid 或 accesstoken。")
+          }
+          if (!/^[0-9a-f]{36}$/i.test(guid)) {
+            throw new Error(
+              `guid 必须是 36 位十六进制（收到 ${guid ? guid.length + " 位" : "空"}）。` +
+                "用 32 位会稳定 401 4100403，看起来像 token 失效。",
+            )
+          }
+
+          const acct = {
+            openid,
+            accessToken,
+            refreshToken: refreshToken || undefined,
+            loginType,
+            guid: guid.toLowerCase(),
+            expiresAt: expiresAt || Date.now() + 30 * 24 * 3600 * 1000,
+          }
+          return authOf(await withProfile(acct, loginType === "2" ? "WX" : "QC"))
         },
       }
     },
@@ -290,7 +390,8 @@ export function methods() {
         }
       },
     },
-    // 无头 / NAS：没有浏览器也没有 Windows 客户端时走这两条
+    // 无头 / NAS / macOS 无 Keychain 授权：直接粘贴已有的 token
+    manualTokenLogin(),
     manualPasteLogin(
       "QC",
       "QQ 登录（粘贴回调地址）",
