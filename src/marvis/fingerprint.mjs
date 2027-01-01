@@ -95,9 +95,11 @@ export async function uskeyOf(acct = {}, identity = {}) {
   }
 
   if (busInfo && (await shimInit(SHIM_APP_KEY, SHIM_APP_VERSION))) {
-    // 反代自持虚拟 guid：把 SDK 的出票身份切到这个账号（token 绑在它上面），
-    //   否则 524 字符票里的 guid 还是客户端真机，与解耦后的会话对不上 → 4100404。
-    if (typeof acct !== "string" && acct?.guid) {
+    // ⚠ 默认不覆盖 SDK 的 guid：beacon_set_common_params 只能改票据里的 guid，
+    //   改不了 qimei36（由 qimei.dll 按本机 svid 生成）。强行注入虚拟 guid 会让
+    //   「guid + qimei36」这一对被拆散 → 4100404。
+    //   只在显式设置 MARVIS_SHIM_SET_IDENTITY=1 时才注入（实验用）。
+    if (process.env.MARVIS_SHIM_SET_IDENTITY === "1" && typeof acct !== "string" && acct?.guid) {
       shimSetIdentity({
         guid: acct.guid,
         openid: acct.openid,
