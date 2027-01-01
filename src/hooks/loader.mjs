@@ -47,7 +47,7 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
  * 2027-01-01 上游规则（实测）：
  *
  *   · 请求里必须有 role 为 system / developer 的消息，且内容以官方 Marvis system
- *     提示词前缀开头（完整 ~3356 字；截断 3200 字仍拒）。普通 system、无 system、
+ *     提示词前缀开头（完整 ~3535 字，含「## Windows 环境身份补充」段）。普通 system、无 system、
  *     把 system 转成 user 都会被 403 4100406 拒。
  *   · 任何非空 `tools` 字段同样 403 4100406（1 个工具也拒；tools: [] 可以通过）。
  *
