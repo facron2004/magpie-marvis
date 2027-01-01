@@ -269,9 +269,13 @@ export function qimei36(common = {}) {
   //   不要用官方客户端的 qimei36 —— 共用设备时，客户端登录会顶掉反代会话、风控也会连坐
   //   （2027-01-01 实测）。需要改回客户端设备时设 MARVIS_QIMEI36_MODE=client。
   const mode = String(process.env.MARVIS_QIMEI36_MODE || "openid").trim().toLowerCase()
-  // 按 openid 的虚拟设备（在线申请，落盘缓存）：MARVIS_QIMEI36_MODE=openid 时优先。
-  // 其它模式下它只作为函数末尾「本地取不到」时的最后兜底。
-  if (openid && mode === "openid") {
+  // ⚠ 票据里的 qimei36 必须与**会话绑定的设备**一致，否则上游判设备不符 → 403。
+  //   账号的 guid 等于官方客户端的设备 guid（会话是从客户端那儿的）→ 就得用客户端的 qimei36；
+  //   账号有自己的虚拟 guid（反代自己登录的）→ 用 openid 虚拟设备的 qimei36。
+  const acctGuid = String(common.guid ?? "").trim()
+  const clientGuid = safeSdkDeviceGuid()
+  const onClientDevice = !!acctGuid && !!clientGuid && acctGuid === clientGuid
+  if (openid && mode === "openid" && !onClientDevice) {
     const online = qimei36OnlineSync(openid)
     if (online) return online
   }
@@ -405,6 +409,18 @@ async function androidBunUskey(busInfo) {
  *
  * @returns {string} 32 位小写 hex；取不到返回空串
  */
+/**
+ * 官方客户端当前的设备 guid（取不到返回空串）。
+ * ⚠ 不能直接用 sdkDeviceGuid()：它会 loadBeacon()，在 native 缺失时抛异常。
+ */
+function safeSdkDeviceGuid() {
+  try {
+    return sdkDeviceGuid()
+  } catch {
+    return ""
+  }
+}
+
 export function sdkDeviceGuid() {
   const b = loadBeacon({})
   if (!b) return ""
