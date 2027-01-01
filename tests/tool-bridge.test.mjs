@@ -13,6 +13,7 @@ import {
   rebuildBridgedSse,
   buildToolBridgePrompt,
   transformBridgedResponse,
+  EMPTY_REPLY_RETRIES,
 } from "../src/marvis/tool-bridge.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
 
@@ -386,4 +387,126 @@ test("transformBridgedResponse：stream=true 但上游回 JSON 时也能还原",
   assert.match(text, /"content":"已确认。"/)
   assert.ok(!text.includes("<tool_call"))
   assert.ok(text.includes("data: [DONE]"))
+})
+
+const emptyReplySse = (reasoning = "先想一下") => [
+  sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: reasoning }, finish_reason: null }] }),
+  sse({
+    id: "x",
+    model: "m",
+    created: 1,
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, reasoning_tokens: 20 },
+  }),
+  "data: [DONE]\n\n",
+].join("")
+
+const answerSse = (content = "完成了") => [
+  sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "再想一下" }, finish_reason: null }] }),
+  sse({ id: "x", model: "m", created: 1, choices: [{ index: 0, delta: { content }, finish_reason: null }] }),
+  sse({
+    id: "x",
+    model: "m",
+    created: 1,
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    usage: { prompt_tokens: 100, completion_tokens: 7 },
+  }),
+  "data: [DONE]\n\n",
+].join("")
+
+function sseBody(raw) {
+  const enc = new TextEncoder()
+  return new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode(raw))
+      controller.close()
+    },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+}
+
+test("空回复重试：只有 reasoning、没有正文/工具调用时自动重发，并产出第二次的正文", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(emptyReplySse()),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(answerSse())
+    },
+  )
+  const text = await res.text()
+  const values = sseValues(text)
+  assert.equal(retries, 1, "空回复应触发一次重问")
+  assert.match(text, /"reasoning_content":"先想一下"/, "第一次的 reasoning 保留")
+  assert.match(text, /"reasoning_content":"再想一下"/, "重问的 reasoning 接在后面")
+  const contentChunk = values.find((v) => typeof v.choices?.[0]?.delta?.content === "string")
+  assert.equal(contentChunk.choices[0].delta.content, "完成了")
+  const finals = values.filter((v) => v.choices?.[0]?.finish_reason)
+  assert.equal(finals.length, 1, "空回复那一次不能提前发 finish_reason")
+  assert.equal(finals[0].choices[0].finish_reason, "stop")
+  assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1, "空回复那一次不能提前发 [DONE]")
+})
+
+test("空回复重试：重试用尽仍是空回复时按原样结束，不无限重问", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(emptyReplySse()),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(emptyReplySse(`重想${retries}`))
+    },
+  )
+  const text = await res.text()
+  const values = sseValues(text)
+  assert.equal(retries, EMPTY_REPLY_RETRIES, "最多重问 EMPTY_REPLY_RETRIES 次")
+  const finals = values.filter((v) => v.choices?.[0]?.finish_reason)
+  assert.equal(finals.length, 1)
+  assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
+})
+
+test("空回复重试：正常正文回复一次成功，不触发重问", async () => {
+  let retries = 0
+  const res = await transformBridgedResponse(
+    sseBody(answerSse("直接回答")),
+    true,
+    TOOLS,
+    async () => {
+      retries += 1
+      return sseBody(answerSse("不该出现"))
+    },
+  )
+  const text = await res.text()
+  assert.equal(retries, 0)
+  assert.match(text, /"content":"直接回答"/)
+})
+
+test("loader 端到端：上游回 reasoning-only 空回复时用同一请求重问并返回正常正文", async () => {
+  const real = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    return sseBody(fetchCalls === 1 ? emptyReplySse() : answerSse("重试成功"))
+  }
+  try {
+    const loader = await loaderHook({}, {})(async () => ({
+      access: "mv_test_offline_only",
+      uid: "0123456789abcdef0123456789abcdef",
+      metadata: { openid: "fedcba9876543210fedcba9876543210", guid: "0".repeat(32), loginType: "1" },
+    }))
+    const res = await loader.fetch("https://yybadaccess.3g.qq.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", stream: true, tools: [TOOL], messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.equal(res.status, 200)
+    const text = await res.text()
+    assert.equal(fetchCalls, 2, "一次空回复 + 一次重问")
+    assert.match(text, /"content":"重试成功"/)
+    assert.equal((text.match(/data: \[DONE\]/g) ?? []).length, 1)
+  } finally {
+    globalThis.fetch = real
+  }
 })

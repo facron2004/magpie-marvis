@@ -21,12 +21,24 @@
 // 整条 SSE 读完再重发会让所有分片的时间戳挤在结尾，TPS 变成百万级；逐片转发后首 token 时间
 // 与上游首字延迟一致，TPS 回到真实值。content 整段缓冲到 finish 再解析（工具调用块可能跨分片、
 // 可能没有闭合标签），解析完再把干净正文和 tool_calls 作为尾部增量发出。
+//
+// 空回复：上游偶尔只回 reasoning_content 就以 stop 结束（实测 DeepSeek V4.1 Flash 1214 via
+// Marvis 在长会话里每几十次会出现一次，output tokens == reasoning tokens，没有正文也没有
+// tool_calls）。网关会把这种回复判成 “an empty reply (the model answered nothing; try again)”，
+// Pi/DSH 收到后整轮直接失败。这里在桥接层自动把同一请求再发几次，把能靠重试恢复的偶发空回复
+// 挡在客户端之前 —— 每次重试前已下发的 reasoning 保留，重试的增量接在后面（与网关自己对空回复
+// 的原位重试一致），最多 EMPTY_REPLY_RETRIES 次，仍为空才按原样交出。
 
 import { randomUUID } from "node:crypto"
 
 const PROMPT_START = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】"
 const PROMPT_END = "【工具调用协议结束】"
 const PROMPT_BLOCK_RE = /【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】[\s\S]*?【工具调用协议结束】\n*/g
+
+/** 空回复（只有 reasoning、没有正文与工具调用）自动重问的次数上限。 */
+export const EMPTY_REPLY_RETRIES = 2
+/** 两次空回复重问之间的短暂停，给偶发的上游抖动一点恢复时间。 */
+const EMPTY_REPLY_RETRY_DELAY_MS = 300
 
 function newCallId() {
   return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`
@@ -801,11 +813,12 @@ function rebuildBridgedSseFromJson(raw, tools = []) {
  * 工具调用标记，再把干净正文 + tool_calls + usage 作为尾部增量发出。
  * @param {ReadableStream<Uint8Array>} body
  * @param {any[]} tools
+ * @param {(() => Promise<Response>) | null} [retrySource] 上游空回复时重发同一请求；没有它就不重试
  * @returns {ReadableStream<Uint8Array>}
  */
-function createBridgedSseStream(body, tools = []) {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
+function createBridgedSseStream(body, tools = [], retrySource = null) {
+  let reader = body.getReader()
+  let decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let mode = null // "sse" | "json"
   let buffer = ""
@@ -813,6 +826,8 @@ function createBridgedSseStream(body, tools = []) {
   let sourceDone = false
   let upstreamDone = false
   let cancelled = false
+  let attempts = 0
+  let pendingRetry = false
   const outbox = []
   const meta = { id: null, model: null, created: null, content: "", finish: null, usage: null, roleEmitted: false, ended: false }
 
@@ -826,11 +841,18 @@ function createBridgedSseStream(body, tools = []) {
     emitDelta({ role: "assistant" })
   }
 
-  const finish = () => {
-    if (meta.ended) return
+  const finish = (forceFinal = false) => {
+    if (meta.ended || pendingRetry) return
+    const { content, calls } = parseBridgedToolCalls(meta.content, tools)
+    // 空回复：既没有正文也没有工具调用，且不是被长度 / 过滤结束。若还有重试机会就先不结束，
+    // 由 pull() 重发同一请求；空回复判定与网关 emptyReplyFailed 对齐。
+    if (!forceFinal && !content && calls.length === 0 && retrySource &&
+      attempts < EMPTY_REPLY_RETRIES && meta.finish !== "length" && meta.finish !== "filter") {
+      pendingRetry = true
+      return
+    }
     meta.ended = true
     ensureRole()
-    const { content, calls } = parseBridgedToolCalls(meta.content, tools)
     if (content) emitDelta({ content })
     if (calls.length > 0) {
       emitDelta({
@@ -847,7 +869,7 @@ function createBridgedSseStream(body, tools = []) {
   }
 
   const handleEvent = (value) => {
-    if (meta.ended) return
+    if (meta.ended || pendingRetry) return
     if (value === "[DONE]") {
       upstreamDone = true
       finish()
@@ -931,26 +953,64 @@ function createBridgedSseStream(body, tools = []) {
     finish()
   }
 
+  const openRetry = async () => {
+    if (cancelled) return false
+    attempts += 1
+    try {
+      reader.cancel().catch(() => {})
+      if (EMPTY_REPLY_RETRY_DELAY_MS > 0) {
+        await new Promise((resolve) => setTimeout(resolve, EMPTY_REPLY_RETRY_DELAY_MS))
+      }
+      if (cancelled) return false
+      const next = await retrySource()
+      if (!next || !next.ok || !next.body) return false
+      reader = next.body.getReader()
+      decoder = new TextDecoder()
+      mode = null
+      buffer = ""
+      rest = ""
+      sourceDone = false
+      upstreamDone = false
+      meta.content = ""
+      meta.finish = null
+      meta.usage = null
+      return true
+    } catch {
+      return false
+    }
+  }
+
   return new ReadableStream({
     async pull(controller) {
       try {
-        while (outbox.length === 0 && !sourceDone && !upstreamDone) {
-          const { value, done } = await reader.read()
-          if (done) {
-            const tail = decoder.decode()
-            if (tail) consume(tail)
-            handleEof()
-            break
+        for (;;) {
+          while (outbox.length === 0 && !sourceDone && !upstreamDone) {
+            const { value, done } = await reader.read()
+            if (done) {
+              const tail = decoder.decode()
+              if (tail) consume(tail)
+              handleEof()
+              break
+            }
+            consume(decoder.decode(value, { stream: true }))
           }
-          consume(decoder.decode(value, { stream: true }))
-        }
-        if (outbox.length > 0) controller.enqueue(encoder.encode(outbox.splice(0).join("")))
-        if (outbox.length === 0 && (sourceDone || upstreamDone)) {
+          if (outbox.length > 0) {
+            controller.enqueue(encoder.encode(outbox.splice(0).join("")))
+            return
+          }
+          if (!sourceDone && !upstreamDone) continue
+          if (pendingRetry) {
+            pendingRetry = false
+            if (await openRetry()) continue
+            finish(true)
+            if (outbox.length > 0) continue
+          }
           if (!sourceDone) {
             sourceDone = true
             reader.cancel().catch(() => {})
           }
           controller.close()
+          return
         }
       } catch (error) {
         if (!cancelled) controller.error(error)
@@ -973,8 +1033,9 @@ function createBridgedSseStream(body, tools = []) {
  * @param {Response} response
  * @param {boolean} isStream
  * @param {any[]} [tools]
+ * @param {(() => Promise<Response>) | null} [retrySource]
  */
-export async function transformBridgedResponse(response, isStream, tools = []) {
+export async function transformBridgedResponse(response, isStream, tools = [], retrySource = null) {
   const headers = new Headers(response.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -986,7 +1047,7 @@ export async function transformBridgedResponse(response, isStream, tools = []) {
       const raw = await response.text()
       return new Response(rebuildBridgedSse(raw, tools).text, { status: response.status, headers })
     }
-    return new Response(createBridgedSseStream(response.body, tools), { status: response.status, headers })
+    return new Response(createBridgedSseStream(response.body, tools, retrySource), { status: response.status, headers })
   }
 
   const raw = await response.text()
