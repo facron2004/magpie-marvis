@@ -16,7 +16,7 @@
 //   · 其余 defaults 外条目**原样保留**：键 / id / name 不改写成别的模型
 //   · 能归一到 defaults 的（旧数字下标 `0`…`7` / 槽位名 `main-auto` /
 //     真实显示名）仍归一成真实显示名，apiId 保留上游槽位名
-//   · `staticModels()` / `providerModels()` 对外仍只有 7 个真实显示模型（0.2.65：恢复 0.2.64
+//   · `staticModels()` / `providerModels()` 对外仍只有 9 个真实显示模型（0.2.66：新增 Flash 1214 / H20
 //     误下架的 external = DeepSeek V4.1 Flash 1017），内部槽位名 `main-auto` 不得出现在 key / id / name
 //   · 用户改过的字段优先，插件只补缺
 
@@ -39,7 +39,7 @@ const defaultKeys = Object.keys(defaults).sort()
 /** 旧真实槽位：上游仍 200，但不在对外展示目录（TABLE）里 */
 const LEGACY_REAL_SLOTS = ["app-auto", "file-auto", "computer-auto", "browser-auto"]
 
-/** 0.2.65 的 7 条默认模型（external = DeepSeek V4.1 Flash 1017 已恢复） */
+/** 0.2.66 的 9 条默认模型（新增 DeepSeek V4.1 Flash 1214 / H20） */
 const MODEL_NAMES = [
   "auto",
   "DeepSeek V4.1 Flash 1017",
@@ -48,6 +48,8 @@ const MODEL_NAMES = [
   "hy4-flash",
   "HY-Vision-2.0-instruct",
   "qwen3-vision",
+  "DeepSeek V4.1 Flash 1214",
+  "DeepSeek V4.1 Flash H20",
 ]
 
 /** 造一条旧真实槽位的配置（形状与 staticModels 的条目一致） */
@@ -209,11 +211,11 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
   assert.equal(merged["auto"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
-test("staticModels() / providerModels() 仍只有 7 个真实显示模型且 main-auto 不可见", () => {
+test("staticModels() / providerModels() 仍只有 9 个真实显示模型且 main-auto 不可见", () => {
   const statics = staticModels()
   const providers = providerModels()
-  assert.equal(Object.keys(statics).length, 7, "对外静态目录 7 条")
-  assert.equal(Object.keys(providers).length, 7, "provider 模型目录 7 条")
+  assert.equal(Object.keys(statics).length, 9, "对外静态目录 9 条")
+  assert.equal(Object.keys(providers).length, 9, "provider 模型目录 9 条")
   assert.deepEqual(Object.keys(statics).sort(), defaultKeys)
   assert.deepEqual([...defaultKeys].sort(), [...MODEL_NAMES].sort())
 

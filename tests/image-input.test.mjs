@@ -150,7 +150,9 @@ test("loader 将远程图片归一后再发聊天请求，并移除旧 content-l
     assert.equal(calls[1].url, CHAT_URL)
     const sent = JSON.parse(calls[1].init.body)
     assert.equal(sent.model, "main-auto")
-    assert.equal(sent.messages[0].content[0].image_url.url, DATA_URI)
+    assert.equal(sent.messages[0].role, "system", "出网前自动补官方 system 前缀")
+    const userMsg = sent.messages.find((m) => m.role === "user")
+    assert.equal(userMsg.content[0].image_url.url, DATA_URI)
     assert.equal(calls[1].init.headers["content-length"], undefined)
     assert.equal(calls[1].init.headers["Content-Length"], undefined)
   } finally {

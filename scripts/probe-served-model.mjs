@@ -24,8 +24,9 @@ import { join } from "node:path"
 
 import { llmHeaders } from "../src/marvis/protocol.mjs"
 import { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel } from "../src/context.mjs"
+import { OFFICIAL_SYSTEM_PREFIX } from "../src/marvis/official-system.mjs"
 
-const DEFAULT_SLOTS = ["main-auto", "deepseek-v4.1-flash-external", "hy4", "hy4-flash"]
+const DEFAULT_SLOTS = ["main-auto", "deepseek-v4.1-flash-external", "deepseek-v4-flash-official", "deepseek-v4.1-flash-h20", "hy4", "hy4-flash"]
 const TIMEOUT_MS = 60_000
 
 function parseArgs(argv) {
@@ -93,7 +94,7 @@ async function servedModel(acct, slot) {
       model: slot,
       stream: true,
       max_tokens: 8,
-      messages: [{ role: "user", content: "hi" }],
+      messages: [{ role: "system", content: OFFICIAL_SYSTEM_PREFIX }, { role: "user", content: "hi" }],
     }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })

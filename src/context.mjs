@@ -246,10 +246,15 @@ const DEFAULT_OUTPUT = 32_000
  *   hy4-pro · hy4-turbo · hy4-flash-preview · hy4-flash-261017（400）
  *
  * 已下线、不再展示（旧路由仍可用，见 LEGACY_DISPLAY_ALIASES）：
- *   deepseek-v4-pro-external → 现在服务 deepseek-v4.1-flash-external（与上面的显式槽位同一个模型，不重复列）
+ *   deepseek-v4-pro-external / deepseek-v4-pro-official → 2027-01-01 实测落点是
+ *     deepseek-v4.1-flash-h20（marvis-actual-model: deepseek-v4.1-flash-router），归一到下面的 H20 槽位
  *   hy3-preview-agent → deepseek-v4-flash-volcengine；hy3-preview-agent-real → hy4-flash
- *   app-auto / file-auto / computer-auto / browser-auto → deepseek-v4.1-flash-external（official 已并进 external）
+ *   app-auto / file-auto / computer-auto / browser-auto：上游仍 200（app-auto → external，file/computer/browser-auto → H20/router）
  *   hunyuan-2.0-instruct-20251111 → 200，但响应头 actual 是 hy4-flash、无 reasoning（hy4-flash 的旧入口，不重复列）
+ *
+ * 2027-01-01 新增实测可用：
+ *   deepseek-v4-flash-official → 同名响应，带 reasoning（zhuweiyou README 称实际是 1214 版）
+ *   deepseek-v4.1-flash-h20 → 同名响应（marvis-actual-model 可能是 deepseek-v4.1-flash-router）
  */
 const TABLE = [
   // ── 自动路由（默认）────────────────────────────────────────────
@@ -277,6 +282,12 @@ const TABLE = [
   // ── 其他 ────────────────────────────────────────────────────
   // 上游实际 id 是内部号 server:279790（自报 Qwen3）；显示名取它自报的型号 + 能力后缀。
   ["venus-vision-llm", "qwen3-vision", 32_000, { vision: true, tools: true }],
+
+  // ── 2027-01-01 新增实测 ─────────────────────────────────────
+  // DeepSeek V4.1 Flash 1214 版（显示名按 zhuweiyou 实测）；带 reasoning。
+  ["deepseek-v4-flash-official", "DeepSeek V4.1 Flash 1214", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  // H20 / router 落点（deepseek-v4-pro-external / deepseek-v4-pro-official 实际服务的就是它）。
+  ["deepseek-v4.1-flash-h20", "DeepSeek V4.1 Flash H20", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
 ]
 
 function costOf(cap) {
@@ -362,9 +373,9 @@ export const MODEL_ALIASES = Object.freeze(
  * provider 卡片里的开关（magpie 的 `auth.options`）。
  *
  * 目前为空：旧的「403 兜底改写首行 / 每个请求都改写首行」两个开关已退役。
- * 原因：上游拒的是 `role: "system" / "developer"` 消息本身，不是首句身份词；
- * loader 出网前已自动把 system / developer 消息转为 user 角色（提示词正文原样保留），
- * 既不需要手动改首行，也不再用「内容过滤 / 换首行重试」开关误导用户。
+ * 2027-01-01 起上游规则是：请求必须带官方 Marvis system 模板前缀，且任何非空 tools 都拒；
+ * loader 已自动补官方 system 前缀（保留用户 system 文本）并把 tools 改走文本桥接，
+ * 不需要也不应让用户手动开关或改首行。
  *
  * 若未来重新添加开关，magpie 的约束是：`key` 匹配 `[a-z0-9_-]{1,40}` 且唯一、
  * `label` ≤60 字符、不写 `description`（多一行会压到下面的模型列表）、最多 16 条。
@@ -389,6 +400,8 @@ export const PLUGIN_OPTIONS = Object.freeze([])
 const SERVED_BY_SLOT = Object.freeze({
   "main-auto": null,
   "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
+  "deepseek-v4-flash-official": "deepseek-v4-flash-official",
+  "deepseek-v4.1-flash-h20": "deepseek-v4.1-flash-h20",
   "deepseek-v4-flash-volcengine": "deepseek-v4-flash-volcengine",
   "venus-vision-llm": "server:279790",
 })
@@ -419,9 +432,11 @@ export const DISPLAY_BY_SLOT = Object.freeze(
  *   UNAVAILABLE_MODEL_IDS，列表里被清掉、请求在本地 404（见下），不再默默归一续命。
  */
 const LEGACY_DISPLAY_ALIASES = Object.freeze({
-  // 0.2.59 的防降级条目（`deepseek-v4-pro-external` 槽位）→ 显式 external 槽位（同一个模型）
-  "deepseek-v4-pro-202606": "deepseek-v4.1-flash-external",
-  "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
+  // 0.2.59 的防降级 / pro 条目：2027-01-01 实测两者都落到 deepseek-v4.1-flash-h20（router）
+  "deepseek-v4-pro-202606": "deepseek-v4.1-flash-h20",
+  "deepseek-v4-pro-external": "deepseek-v4.1-flash-h20",
+  "deepseek-v4-pro-official": "deepseek-v4.1-flash-h20",
+  "deepseek-v4.1-flash-router": "deepseek-v4.1-flash-h20",
   // 0.2.64 删掉的重复槽位（上游已并进 external）→ 现在的实际槽位
   "deepseek-v4.1-flash-official": "deepseek-v4.1-flash-external",
   // 0.2.59 的 hy3-preview-agent 显示名 → 现在的实际模型

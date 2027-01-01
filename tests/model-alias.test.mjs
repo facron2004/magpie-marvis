@@ -43,8 +43,8 @@ test("loader 确实调用了归一函数（改回不调用会 400）", () => {
 
 test("旧显示名 deepseek-v4-pro-202606 仍能归一（改名不打断已有路由）", () => {
   // 0.2.22 及以前该槽位的展示名就是它；用户路由组里可能还写着这个名字。
-  // 0.2.60 起 `deepseek-v4-pro-external` 槽位 → 显式的 deepseek-v4.1-flash-external 槽位。
-  assert.equal(canonicalModelId("deepseek-v4-pro-202606"), "deepseek-v4.1-flash-external")
+  // 2027-01-01 实测 pro 系列落点是 deepseek-v4.1-flash-h20（router），不再归一到 external。
+  assert.equal(canonicalModelId("deepseek-v4-pro-202606"), "deepseek-v4.1-flash-h20")
 })
 
 test("0.2.65：261017 旧名字停用（不再归一续命，请求本地 404）", () => {
@@ -72,7 +72,11 @@ test("现役 external 槽位（= DeepSeek V4.1 Flash 1017）不在停用名单�
   assert.equal(displayModelId("deepseek-v4.1-flash-external"), "DeepSeek V4.1 Flash 1017", "显示名写实际版本，发上游仍是槽位名")
   // 0.2.64：official 并进 external —— 旧 official 名仍归一到现役槽位
   assert.equal(canonicalModelId("deepseek-v4.1-flash-official"), "deepseek-v4.1-flash-external")
-  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4.1-flash-external")
+  assert.equal(canonicalModelId("deepseek-v4-pro-external"), "deepseek-v4.1-flash-h20")
+  assert.equal(canonicalModelId("deepseek-v4-pro-official"), "deepseek-v4.1-flash-h20")
+  assert.equal(canonicalModelId("deepseek-v4.1-flash-router"), "deepseek-v4.1-flash-h20")
+  assert.equal(canonicalModelId("DeepSeek V4.1 Flash 1214"), "deepseek-v4-flash-official")
+  assert.equal(canonicalModelId("DeepSeek V4.1 Flash H20"), "deepseek-v4.1-flash-h20")
   assert.equal(displayModelId("main-auto"), "auto")
 })
 

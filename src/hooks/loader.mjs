@@ -23,6 +23,8 @@ import {
 } from "../marvis/cooldown.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { ensureOfficialSystem } from "../marvis/system-prefix.mjs"
+import { prepareToolsBridge, transformBridgedResponse } from "../marvis/tool-bridge.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -42,40 +44,22 @@ const RISK_BLOCK = /4100404|风控拦截/
 const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
 /**
- * 2026-12-28 晚实测定位（单变量对照 + 口令暗号指令遵循验证）：
+ * 2027-01-01 上游规则（实测）：
  *
- * 上游 `/v1/chat/completions` 接入网关（120ms 内返回、无 `marvis-*` 响应头的 38 字节
- * `{"code":4100406,"msg":"非法请求"}`）当时拒绝的是**请求里任何位置存在 `role: "system"` /
- * `role: "developer"` 消息本身**，而不是首行身份词：
- *   · 不带 system 的 `hi` → 200；加上 `"You are a helpful assistant."` 的 system → 立刻 4100406；
- *   · 换兜底首行 / 抹身份词 / 打断 ply、lsf → 照样 4100406（旧版因此白重试 3 次再让宿主重试 7 次）；
- *   · 把同样的 system 文本原样改成 `role: "user"` → 200，且模型严格服从其中指令（暗号测试通过）；
- *   · 多轮 `tools` + `assistant.tool_calls` + `role: "tool"` + `stream: true` 混合也实测 200。
+ *   · 请求里必须有 role 为 system / developer 的消息，且内容以官方 Marvis system
+ *     提示词前缀开头（完整 ~3356 字；截断 3200 字仍拒）。普通 system、无 system、
+ *     把 system 转成 user 都会被 403 4100406 拒。
+ *   · 任何非空 `tools` 字段同样 403 4100406（1 个工具也拒；tools: [] 可以通过）。
  *
- * 因此 loader 在出网前统一把 `messages` / `input` 里的 system、developer 角色转为 user
- * （见 `convertSystemMessagesToUser`），默认不改首行内容、不做改首行重试。
- * 若转换后上游仍回 `4100406` / `非法请求`（排除 4100404 风控、4100403 登录失效），
+ * 因此 loader 出网前做两件事（仅官方网关，自定义上游不受影响）：
+ *   1. 用 ensureOfficialSystem 把 system / developer 收拢并补官方前缀（无 system 自动补）
+ *   2. 用 prepareToolsBridge 删掉 tools 字段、把工具定义和调用协议写进最后一条 user，
+ *      再把响应里的 <tool_call> 还原成标准 tool_calls。
+ *
+ * 若做了以上处理后上游仍回 4100406 / 非法请求（排除 4100404 风控、4100403 登录失效），
  * 按**不可重试的请求参数拒绝**返回 HTTP 400 `upstream_request_rejected`，防止重试风暴放大风控。
  */
 const GATEWAY_REJECT = /4100406|非法请求|permission_error/i
-
-/**
- * 把 messages 里的 `role: "system"` / `role: "developer"` 转成 `role: "user"`。
- *
- * 只改 `role` 字段，`content`（字符串或内容块数组）与其余字段一个字符不动，
- * 保留原始指令文本与提示词布局。没有任何 system / developer 消息时返回原数组引用。
- */
-function convertSystemMessagesToUser(messages) {
-  if (!Array.isArray(messages)) return messages
-  let touched = false
-  const out = messages.map((message) => {
-    if (!message || typeof message !== "object") return message
-    if (message.role !== "system" && message.role !== "developer") return message
-    touched = true
-    return { ...message, role: "user" }
-  })
-  return touched ? out : messages
-}
 
 /**
  * 上游内容过滤只看最后一个 user 消息，去掉空白/零宽字符后按子串匹配。
@@ -372,6 +356,8 @@ export function loaderHook(input, options = {}) {
         let unavailableModel = null
         /** 解析后的请求体 —— 错误分流与响应诊断要用它 */
         let requestJson = null
+        /** 本次是否走了 tools 文本桥接（响应需要还原 tool_calls） */
+        let bridgeTools = null
         if (typeof body === "string") {
           let json = null
           try {
@@ -422,17 +408,32 @@ export function loaderHook(input, options = {}) {
                 json.input = sanitizedInput
                 changed = true
               }
-              // 上游接入网关直接拒收 system / developer 角色消息本身（4100406）。
-              // 出网前统一转成 user 角色，content 与其他字段保持原样。
-              const messagesOut = convertSystemMessagesToUser(json.messages)
-              if (messagesOut !== json.messages) {
-                json = { ...json, messages: messagesOut }
-                changed = true
-              }
-              const inputOut = convertSystemMessagesToUser(json.input)
-              if (inputOut !== json.input) {
-                json = { ...json, input: inputOut }
-                changed = true
+              // 2027-01-01 起上游要求官方 system 模板前缀，且拒绝任何非空 tools。
+              // 仅官方网关做这两项改写；自定义上游按 OpenAI 兼容惯例原样转发。
+              if (!upstream.enabled) {
+                const shape = /\/messages\b/.test(url) ? "anthropic" : /\/responses\b/.test(url) ? "responses" : "chat"
+                const withSys = ensureOfficialSystem(json, shape)
+                if (withSys !== json) {
+                  json = withSys
+                  changed = true
+                }
+                const bridge = prepareToolsBridge(json, shape)
+                if (bridge.json !== json) {
+                  json = bridge.json
+                  changed = true
+                }
+                if (bridge.bridged) bridgeTools = bridge.tools
+                // 桥接/合并系统消息后再对最后一条 user 做内容过滤词打断
+                const afterSanitize = sanitizeLastUserMessage(json.messages)
+                if (afterSanitize !== json.messages) {
+                  json.messages = afterSanitize
+                  changed = true
+                }
+                const afterInput = sanitizeLastUserMessage(json.input)
+                if (afterInput !== json.input) {
+                  json.input = afterInput
+                  changed = true
+                }
               }
             }
             requestJson = json
@@ -484,6 +485,7 @@ export function loaderHook(input, options = {}) {
         const text = response.ok ? "" : await readErrorText(response)
         if (response.ok) {
           if (!upstream.enabled) clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
+          if (bridgeTools) return await transformBridgedResponse(response, requestJson?.stream === true)
           return normalizeStreaming(response)
         }
         if (RISK_BLOCK.test(text)) {
@@ -527,15 +529,15 @@ export function loaderHook(input, options = {}) {
           })
         }
         if (response.status === 403 && GATEWAY_REJECT.test(text)) {
-          // 网关接入层拒绝（典型为 4100406 非法请求）。与 system 首句指纹无关，
-          // 也不同于 4100404 风控和 4100403 登录失效（上面两个分支已先行处理）。
+          // 网关接入层拒绝（典型为 4100406 非法请求）。已做官方 system 前缀注入与 tools 文本桥接；
+          // 仍被拒时区别于 4100404 风控和 4100403 登录失效（上面两个分支已先行处理）。
           // 返回 400 不可重试错误，避免宿主按 503 重试 7 次放大请求量与风控。
           const modelLabel = String(requestJson?.model || DEFAULT_MODEL)
           return errorResponse(
             400,
             "upstream_request_rejected",
-            `Marvis 暂时拒绝了本次请求（模型 ${modelLabel}，HTTP 403）。` +
-              `账号登录和额度均正常，无需重新登录或修改提示词；本次未做重复重试。` +
+            `Marvis 拒绝了本次请求（模型 ${modelLabel}，HTTP 403）。` +
+              `账号登录和额度均正常，无需重新登录；插件已自动补官方 system 模板并把工具改走文本桥接，本次未做重复重试。` +
               `请稍后重发一次，或切换其他可用模型。`,
             {},
             "invalid_request_error",
@@ -555,4 +557,4 @@ export function loaderHook(input, options = {}) {
   }
 }
 
-export { DEFAULT_MODEL, credsOf, convertSystemMessagesToUser }
+export { DEFAULT_MODEL, credsOf }
