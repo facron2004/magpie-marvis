@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.67 — 2027-01-01
+
+**修（工具文本桥接三连：正文漏出 `<tool_call>` / DSML、流式读完才重发导致 TPS 爆表、工具协议塞最后一条 user 导致缓存命中被压在 ~75%）**
+
+- `src/marvis/tool-bridge.mjs` 解析器重写：除约定 `<tool_call>{JSON}</tool_call>` 外，兼容模型实际漏出的 `<tool_call name="…">{"arguments":…}`、`<parameter name="…">…</parameter>`（含 DSML 包裹与 `string="false"` 的数字/布尔/对象）、裸 `<｜｜DSML｜｜ calls>{JSON}`，以及只有开头标签的残片 `<tool_call name="…">`；能还原的调用照常执行（同一消息内按 name+arguments 去重），只有标签没有参数的残片从正文剥离，正文不再出现工具调用标记；`reasoning_content` 不参与解析
+- 流式桥接改为增量：`reasoning_content` 分片到达即转发（DSH 的首 token 时间与 TPS 恢复真实），`content` 仍缓冲到结束以解析跨分片/未闭合的工具调用，随后补发干净正文、`tool_calls`、`usage` 与 `finish_reason`；SSE 帧跨网络 chunk 也能解析；上游 `stream: true` 却回 JSON 时仍能还原
+- 工具定义与调用协议改放进稳定 system 前缀（`ensureOfficialSystem` 之后）：约 20k–30k token 的协议不再每轮被剥掉再塞到最后一条 user、导致缓存前缀从那里断开；同会话多轮出网 body 的 system 逐字节一致，第二轮起协议走 `cache_read`，缓存命中不再被压在 ~75%
+- 协议文本补充「只能使用 `<tool_call>{JSON}</tool_call>`，不要输出 `<tool_call name=...>` / `<parameter>` / DSML / 块外重复标记」的约束；新增/更新回归：真实漏出片段（JSON、parameter、DSML、混合、残片、去重）、reasoning 先到、SSE 跨 chunk、JSON fallback、system 前缀逐字节稳定；全量 246 项（242 过、4 skip、0 失败）
+
 ## 0.2.66 — 2027-01-01
 
 **修（2027-01-01 上游新规：必须带官方 Marvis system 前缀、任何非空 tools 都被 4100406 拒；0.2.65 的 system→user 方案因此全部失败）**
