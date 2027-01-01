@@ -22,7 +22,7 @@ import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { shimAvailable, shimInit, shimQimei, shimUskey } from "./beacon-shim.mjs"
+import { shimAvailable, shimInit, shimQimei, shimUskey, shimSetIdentity } from "./beacon-shim.mjs"
 import {
   macAvailable,
   macErrorText,
@@ -95,6 +95,15 @@ export async function uskeyOf(acct = {}, identity = {}) {
   }
 
   if (busInfo && (await shimInit(SHIM_APP_KEY, SHIM_APP_VERSION))) {
+    // 反代自持虚拟 guid：把 SDK 的出票身份切到这个账号（token 绑在它上面），
+    //   否则 524 字符票里的 guid 还是客户端真机，与解耦后的会话对不上 → 4100404。
+    if (typeof acct !== "string" && acct?.guid) {
+      shimSetIdentity({
+        guid: acct.guid,
+        openid: acct.openid,
+        loginType: String(acct.loginType === "2" ? "WX" : acct.loginType === "1" ? "QC" : acct.loginType ?? ""),
+      })
+    }
     const ticket = shimUskey(busInfo)
     if (ticket) return ticket
   }

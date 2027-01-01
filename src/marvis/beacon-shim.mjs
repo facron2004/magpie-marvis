@@ -77,6 +77,7 @@ export async function shimInit(appKey, appVer) {
         marvis_shim_init: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.int },
         marvis_shim_uskey: { args: [FFIType.cstring, FFIType.ptr, FFIType.int], returns: FFIType.int },
         marvis_shim_qimei: { args: [FFIType.ptr, FFIType.int], returns: FFIType.int },
+        marvis_shim_set_identity: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.int },
         marvis_shim_status: { args: [FFIType.ptr, FFIType.int], returns: FFIType.int },
       })
     }
@@ -93,6 +94,34 @@ export async function shimInit(appKey, appVer) {
   } catch (err) {
     shimError = `${err?.name ?? "Error"}: ${err?.message ?? err}`
     return false
+  }
+}
+
+/**
+ * 把官方 SDK 的出票身份切到账号自己的虚拟设备上。
+ *
+ * 反汇编 beacon_wrapper.dll 确认 `beacon_set_common_params(json, &ok)` 会覆盖
+ * SDK 的 common_params（含 guid / login_openid / login_type），使后续
+ * `beacon_get_uskey` 产出的 524 字符票绑定这个 guid；而 qimei36 仍由
+ * qimei.dll 依据本机设备生成（SDK 没有公开替换 qimei36 的入口）。
+ *
+ * @param {{ guid?: string, openid?: string, loginType?: string }} acct
+ * @returns {number} 0=成功；负数=失败
+ */
+export function shimSetIdentity(acct = {}) {
+  if (!initOk || !lib) return -1
+  const guid = String(acct.guid ?? "").trim()
+  if (!guid) return -2
+  const common = { guid }
+  if (acct.openid) common.login_openid = String(acct.openid)
+  if (acct.loginType) common.login_type = String(acct.loginType)
+  try {
+    return lib.symbols.marvis_shim_set_identity(
+      Buffer.from(JSON.stringify(common) + "\0"),
+      Buffer.from("\0"),
+    )
+  } catch {
+    return -3
   }
 }
 

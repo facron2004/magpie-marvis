@@ -21,12 +21,17 @@
 typedef int (*fn_init)(const char *, const char *);
 typedef int (*fn_get_uskey)(void *, const char *, char *, int);
 typedef int (*fn_get_qimei)(char *, int);
+typedef int (*fn_set_common_params)(const char *, int *);
+typedef int (*fn_set_login_identity)(const char *, int *);
 typedef void *(*fn_ctx_getter)(void);
 
 static HMODULE g_beacon = NULL;
 static fn_init p_init = NULL;
 static fn_get_uskey p_uskey = NULL;
 static fn_get_qimei p_qimei = NULL;
+static fn_set_common_params p_set_common_params = NULL;
+static fn_set_login_identity p_set_login_identity = NULL;
+static char g_app_key[128] = "";
 static void *g_ctx = NULL;
 static char g_err[512] = "";
 static int g_app_ver_used = 0;
@@ -94,6 +99,9 @@ __declspec(dllexport) int marvis_shim_init(const char *appKey, const char *appVe
   p_init = (fn_init)GetProcAddress(g_beacon, "beacon_init");
   p_uskey = (fn_get_uskey)GetProcAddress(g_beacon, "beacon_get_uskey");
   p_qimei = (fn_get_qimei)GetProcAddress(g_beacon, "beacon_get_qimei");
+  p_set_common_params = (fn_set_common_params)GetProcAddress(g_beacon, "beacon_set_common_params");
+  p_set_login_identity = (fn_set_login_identity)GetProcAddress(g_beacon, "beacon_set_login_identity");
+
   if (!p_init || !p_uskey) {
     set_err("beacon exports missing");
     return -3;
@@ -170,6 +178,52 @@ __declspec(dllexport) int marvis_shim_qimei(char *out, int outLen) {
   return n;
 }
 
+/**
+ * 把官方 Beacon SDK 的「设备身份」切到反代自持的虚拟设备上。
+ *
+ * 两个导出函数都接受 JSON 字符串 + int* 成功标志：
+ *   beacon_set_common_params(json, &ok)  —— 覆盖 SDK 的 common_params
+ *   beacon_set_login_identity(json, &ok) —— 覆盖 SDK 的登录身份绑定
+ *
+ * @param commonJson   {"guid":"...","qimei36":"..."} 等
+ * @param identityJson {"openid":"...","login_type":"WX"} 等（可空，跳过）
+ * @return 0=成功；负数=失败，原因写进 g_err
+ */
+__declspec(dllexport) int marvis_shim_set_identity(
+    const char *commonJson, const char *identityJson) {
+  if (!g_ctx || !p_set_common_params) {
+    set_err("set_identity: SDK 未初始化或缺少 beacon_set_common_params");
+    return -1;
+  }
+  if (!commonJson || !*commonJson) {
+    set_err("set_identity: commonJson 为空");
+    return -2;
+  }
+  int ok = 0;
+  int rc = p_set_common_params(commonJson, &ok);
+  // 反汇编确认：第二参是 bool*（解析/变更标志），rc==0 才是成功判据
+  if (rc != 0) {
+    snprintf(g_err, sizeof(g_err), "set_common_params rc=%d ok=%d", rc, ok);
+    return -3;
+  }
+  if (identityJson && *identityJson && p_set_login_identity) {
+    ok = 0;
+    rc = p_set_login_identity(identityJson, &ok);
+    if (rc != 0) {
+      snprintf(g_err, sizeof(g_err), "set_login_identity rc=%d ok=%d", rc, ok);
+      return -4;
+    }
+  }
+  g_err[0] = 0;
+  return 0;
+}
+
+/**
+ * 用自定义 guid 重新初始化官方 SDK，使 qimei.dll 按这台虚拟设备生成 qimei36。
+ *
+ * @param guid 32 位小写 hex 的虚拟设备 guid
+ * @return 0=成功；负数=失败
+ */
 __declspec(dllexport) int marvis_shim_status(char *out, int outLen) {
   if (!out || outLen <= 0) return -1;
   snprintf(out, (size_t)outLen,
