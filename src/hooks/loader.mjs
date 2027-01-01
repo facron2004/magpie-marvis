@@ -53,8 +53,9 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
  *
  * 因此 loader 出网前做两件事（仅官方网关，自定义上游不受影响）：
  *   1. 用 ensureOfficialSystem 把 system / developer 收拢并补官方前缀（无 system 自动补）
- *   2. 用 prepareToolsBridge 删掉 tools 字段、把工具定义和调用协议写进最后一条 user，
- *      再把响应里的 <tool_call> 还原成标准 tool_calls。
+ *   2. 用 prepareToolsBridge 删掉 tools 字段、把工具定义和调用协议追加进 system 前缀
+ *      （稳定前缀，第二轮起能被上游缓存；放最后一条 user 会让这段每轮都按未缓存计费），
+ *      再把响应里的 <tool_call> / 带 name 属性 / DSML 等变体还原成标准 tool_calls。
  *
  * 若做了以上处理后上游仍回 4100406 / 非法请求（排除 4100404 风控、4100403 登录失效），
  * 按**不可重试的请求参数拒绝**返回 HTTP 400 `upstream_request_rejected`，防止重试风暴放大风控。
@@ -485,7 +486,7 @@ export function loaderHook(input, options = {}) {
         const text = response.ok ? "" : await readErrorText(response)
         if (response.ok) {
           if (!upstream.enabled) clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
-          if (bridgeTools) return await transformBridgedResponse(response, requestJson?.stream === true)
+          if (bridgeTools) return await transformBridgedResponse(response, requestJson?.stream === true, bridgeTools)
           return normalizeStreaming(response)
         }
         if (RISK_BLOCK.test(text)) {

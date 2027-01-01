@@ -453,7 +453,7 @@ test("Responses /v1/responses：instructions 补前缀，缺失时自动补；in
   }
 })
 
-test("带 tools 请求：出网前删掉 tools 字段，工具定义+协议写进最后一条 user", async () => {
+test("带 tools 请求：出网前删掉 tools 字段，工具定义+协议写进稳定 system 前缀", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
     const req = requestFor("auto")
@@ -468,10 +468,15 @@ test("带 tools 请求：出网前删掉 tools 字段，工具定义+协议写�
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.tools, undefined, "非空 tools 必须删掉")
     assert.equal(sent.tool_choice, undefined)
+    const system = sent.messages.find((m) => m.role === "system")
+    assert.ok(system, "必须带 system（官方前缀 + 协议）")
+    assert.ok(system.content.startsWith(OFFICIAL_SYSTEM_MARKER))
+    assert.ok(system.content.includes("<tool_call>"))
+    assert.ok(system.content.includes("get_weather"))
+    assert.ok(system.content.includes("看天气"))
     const lastUser = [...sent.messages].reverse().find((m) => m.role === "user")
-    assert.ok(lastUser.content.includes("<tool_call>"))
-    assert.ok(lastUser.content.includes("get_weather"))
-    assert.ok(lastUser.content.includes("看天气"))
+    assert.ok(lastUser.content.includes("北京天气"))
+    assert.ok(!lastUser.content.includes("【工具调用协议】"), "协议不能再写入最后一条 user，否则前缀缓存每轮从它这里断开")
   } finally {
     s.restore()
   }
@@ -531,6 +536,9 @@ test("tools 桥接：assistant.tool_calls 与 role: tool 历史摊平成文本",
     assert.equal(assistant.tool_calls, undefined)
     const lastUser = [...sent.messages].reverse().find((m) => m.role === "user")
     assert.ok(lastUser.content.includes("晴 25 度"))
+    const system = sent.messages.find((m) => m.role === "system")
+    assert.ok(system.content.includes("【工具调用协议】"))
+    assert.ok(!lastUser.content.includes("【工具调用协议】"))
   } finally {
     s.restore()
   }
