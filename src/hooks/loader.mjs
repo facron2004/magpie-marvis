@@ -1,4 +1,4 @@
-﻿// ④ auth.loader —— 接管所有出站请求
+// ④ auth.loader —— 接管所有出站请求
 //
 // 这里只做四件事：
 //   1. 每次请求**现签一个 uskey**（同一 uskey 只给 2 次，第 3 次 403）
@@ -486,7 +486,11 @@ export function loaderHook(input, options = {}) {
         const text = response.ok ? "" : await readErrorText(response)
         if (response.ok) {
           if (!upstream.enabled) clearCooldown(PROVIDER, creds.openid, creds.guid, creds.accessToken)
-          if (bridgeTools) return await transformBridgedResponse(response, requestJson?.stream === true, bridgeTools)
+          // 上游偶发只回 reasoning、没有正文/工具调用的空回复（如 DeepSeek V4.1 Flash 1214 在长会话里）：
+          // 桥接层会用同一个 body 重新出网（callUpstream 每次重新签 uskey），不把可恢复的空回复抛给客户端。
+          if (bridgeTools) {
+            return await transformBridgedResponse(response, requestJson?.stream === true, bridgeTools, () => callUpstream(body))
+          }
           return normalizeStreaming(response)
         }
         if (RISK_BLOCK.test(text)) {

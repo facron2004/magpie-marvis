@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.68 — 2027-01-01
+
+**修（上游偶发「只回 reasoning、没有正文/工具调用」的空回复：桥接层自动重问，不再把 “an empty reply” 直接抛给 Pi/DSH）**
+
+- `src/marvis/tool-bridge.mjs` 流式桥接新增空回复重试：上游以 stop 结束但 `content` 与 `tool_calls` 皆空（且不是 `length` / `filter`）时，用同一个请求再出网一次，最多重问 2 次；已下发的 `reasoning_content` 保留，重问的 reasoning 与正文接在后面，只在最后一次尝试才发送 `finish_reason` 与 `[DONE]`。实测 `DeepSeek V4.1 Flash 1214` 在长会话里每几十次会出现一次 output == reasoning 的空回复（12:36、12:39、12:59 三次），网关会判成 `an empty reply (the model answered nothing; try again)`，Pi/DSH 收到后整轮失败；重问后拿到正常正文，不再中断
+- `src/hooks/loader.mjs` 把上游出网函数 `callUpstream(body)` 作为重问回调传给桥接（每次重新签发 uskey，仍是同一模型/会话）；reasoning 仍逐片立即下发，不牺牲首 token 时间与 TPS
+- 回归：`tests/tool-bridge.test.mjs` 新增空回复重问一次即成功、重问用尽按原样结束、正常回复不重问、loader 端到端重问共 4 项；全量 250 项（246 过、4 skip、0 失败）
+
 ## 0.2.67 — 2027-01-01
 
 **修（工具文本桥接三连：正文漏出 `<tool_call>` / DSML、流式读完才重发导致 TPS 爆表、工具协议塞最后一条 user 导致缓存命中被压在 ~75%）**
