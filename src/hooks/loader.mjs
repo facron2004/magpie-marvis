@@ -22,8 +22,9 @@ import {
   prepareNativeMessagesBody,
   normalizeNativeCompletionObject,
   buildToolRequiredMap,
-  validateNativeToolCalls,
+  resolveNativeCompletion,
   stabilizeNativeToolStream,
+  NATIVE_EMPTY_FALLBACK_TEXT,
   messagesCharCount,
   isNativeContextOverflow,
 } from "../marvis/messages-lane.mjs"
@@ -881,18 +882,19 @@ export function loaderHook(input, options = {}) {
           return {
             slot: planSlot,
             toolCalls: Array.isArray(ch.message.tool_calls) ? ch.message.tool_calls : [],
+            content: ch.message.content ?? "",
             finishReason: ch.finish_reason,
             usage: norm.usage,
           }
         }
 
-        const wrapNativeOk = async (okRes, slotModel, requiredMap, recover) => {
+        const wrapNativeOk = async (okRes, slotModel, resolveCtx, recover) => {
           const norm = normalizeStreaming(okRes)
           if (wantsStream) {
             return tagSentModel(
               stabilizeNativeToolStream(norm, {
                 model: slotModel,
-                requiredMap,
+                ...resolveCtx,
                 recover,
                 maxRecoveries: 2,
               }),
@@ -907,33 +909,65 @@ export function loaderHook(input, options = {}) {
           }
           try {
             let obj = normalizeNativeCompletionObject(JSON.parse(raw), slotModel)
-            // 非流式同样兜底：若 tool_calls JSON 非法/缺 required/length 截断，用非流式自动补问替换后再返回
-            const findInvalidChoice = (o) => {
-              const list = Array.isArray(o?.choices) ? o.choices : []
-              for (const ch of list) {
-                const tcs = ch?.message?.tool_calls
-                if (Array.isArray(tcs) && tcs.length > 0) {
-                  const v = validateNativeToolCalls(tcs, requiredMap)
-                  if (!v.ok || ch.finish_reason === "length") return ch
+            // 非流式与流式同一套判定：合法 tool_calls / 正文标签本地还原 / 空回复或裸标签非流式跨槽补问 / 兜底非空提示文本
+            const choices = Array.isArray(obj.choices) ? obj.choices : []
+            const nextChoices = []
+            let outModel = obj.model || slotModel
+            let outUsage = obj.usage
+            for (const ch of choices) {
+              if (!ch || !ch.message || typeof ch.message !== "object") {
+                nextChoices.push(ch)
+                continue
+              }
+              let r = resolveNativeCompletion(
+                { content: ch.message.content, toolCalls: ch.message.tool_calls, finishReason: ch.finish_reason },
+                resolveCtx,
+              )
+              if (r.kind === "passthrough_filter") {
+                nextChoices.push(ch)
+                continue
+              }
+              let usedModel = outModel
+              let usedUsage = null
+              if (r.kind === "recover" && recover) {
+                for (let attempt = 1; attempt <= 2; attempt += 1) {
+                  const rec = await recover({ attempt, currentSlot: slotModel, reason: r.reason })
+                  if (!rec || typeof rec !== "object") continue
+                  const nr = resolveNativeCompletion(
+                    { content: rec.content, toolCalls: rec.toolCalls, finishReason: rec.finishReason },
+                    resolveCtx,
+                  )
+                  if (nr.kind === "tools" || nr.kind === "text") {
+                    r = nr
+                    if (rec.slot) usedModel = rec.slot
+                    if (rec.usage) usedUsage = rec.usage
+                    break
+                  }
                 }
               }
-              return null
-            }
-            const badChoice = findInvalidChoice(obj)
-            if (badChoice && recover) {
-              for (let attempt = 1; attempt <= 2; attempt += 1) {
-                const rec = await recover({ attempt, currentSlot: slotModel, reason: "non-stream invalid tool_calls" })
-                if (!rec || !Array.isArray(rec.toolCalls)) continue
-                const rv = validateNativeToolCalls(rec.toolCalls, requiredMap)
-                if (rv.ok && rv.calls.length > 0 && rec.finishReason !== "length") {
-                  badChoice.message = { ...badChoice.message, tool_calls: rv.calls, content: badChoice.message.content ?? null }
-                  badChoice.finish_reason = rec.finishReason || "tool_calls"
-                  obj = { ...obj, model: rec.slot || obj.model, choices: [...obj.choices] }
-                  if (rec.usage) obj.usage = rec.usage
-                  break
-                }
+              let nextMsg = { ...ch.message }
+              let nextFinish = ch.finish_reason
+              if (r.kind === "tools") {
+                nextMsg.tool_calls = r.toolCalls
+                nextMsg.content = r.content ?? null
+                nextFinish = "tool_calls"
+              } else if (r.kind === "text") {
+                delete nextMsg.tool_calls
+                nextMsg.content = r.content
+                nextFinish = r.finishReason === "length" ? "length" : "stop"
+              } else {
+                delete nextMsg.tool_calls
+                nextMsg.content = NATIVE_EMPTY_FALLBACK_TEXT
+                nextFinish = "stop"
+              }
+              nextChoices.push({ ...ch, message: nextMsg, finish_reason: nextFinish })
+              if (nextChoices.length === 1) {
+                outModel = usedModel || outModel
+                if (usedUsage) outUsage = usedUsage
               }
             }
+            obj = { ...obj, model: outModel, choices: nextChoices }
+            if (outUsage) obj.usage = outUsage
             return tagSentModel(
               new Response(JSON.stringify(obj), {
                 status: 200,
@@ -952,7 +986,14 @@ export function loaderHook(input, options = {}) {
         /** 依次尝试原生内部槽 qwen-memory-compression-int8 → observation-compress-model */
         const runNativeLane = async (clean, nativeTargetUrl) => {
           let last = { status: 503, text: "native lane unreachable", chars: 0 }
-          const requiredMap = buildToolRequiredMap(clean?.tools || clean?.functions)
+          const toolsList = Array.isArray(clean?.tools) ? clean.tools : (Array.isArray(clean?.functions) ? clean.functions : [])
+          const requiredMap = buildToolRequiredMap(toolsList)
+          const allowedToolNames = new Set()
+          for (const t of toolsList) {
+            const n = String(t?.function?.name ?? t?.name ?? "").trim()
+            if (n) allowedToolNames.add(n)
+          }
+          const resolveCtx = { requiredMap, allowedToolNames, tools: toolsList }
           for (const slot of NATIVE_MESSAGES_SLOTS) {
             const payloadObj = prepareNativeMessagesBody(clean, slot)
             const payloadStr = JSON.stringify(payloadObj)
@@ -974,7 +1015,7 @@ export function loaderHook(input, options = {}) {
               last = { status: 503, text: `network: ${err?.message ?? err}`, chars: last.chars }
               continue
             }
-            if (res.ok) return { kind: "done", response: await wrapNativeOk(res, slot, requiredMap, recover) }
+            if (res.ok) return { kind: "done", response: await wrapNativeOk(res, slot, resolveCtx, recover) }
             let t = ""
             try {
               t = await res.clone().text()
