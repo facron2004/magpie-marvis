@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.15 — 2027-01-02
+
+**改（模型显示名改为 `marvis-` 品牌前缀 + 真实模型名，一眼看出背后是什么模型）**
+
+- 修正 0.3.14：`marvis-ultra` / `marvis-max` / `marvis-pro` 等纯代号看不出真实模型，现改为 `marvis-` 前缀 + 真实模型名（小写连字符）：`marvis-deepseek-v4.1-flash-auto` / `marvis-deepseek-v4.1-flash-261017` / `marvis-deepseek-v4.1-flash-1017` / `marvis-deepseek-v4.1-flash-1214` / `marvis-deepseek-v4.1-flash-h20` / `marvis-deepseek-v4-flash` / `marvis-deepseek-v4-flash-260731` / `marvis-hunyuan-hy4` / `marvis-hunyuan-hy4-flash` / `marvis-hunyuan-hy3` / `marvis-hunyuan-vision-2.0` / `marvis-qwen3-vision` / `marvis-claude-sonnet-4-6` / `marvis-claude-opus-4-6` / `marvis-gpt-5.4`
+- 上游槽位（`apiId`）不变；0.3.14 的纯代号名与 0.3.13 及以前的真实显示名都保留在 `LEGACY_DISPLAY_ALIASES` 里归一成槽位，旧路由 / 旧配置升级后继续可用
+- README / `registry-entry.json` 同步改为带真实模型名的介绍；测试同步断言新显示名（含「必须是 `marvis-` 前缀 + 真实模型名」与 0.3.14 旧名兼容）
+
 ## 0.3.14 — 2027-01-02
 
 **改（模型显示名统一包装为 `marvis-*`，不再直接暴露上游模型名）**

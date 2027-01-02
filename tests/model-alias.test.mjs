@@ -44,7 +44,7 @@ test("两条 4.1f 条目并存，但归一到不同槽位", () => {
     canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
     "两条条目不能塌成同一个槽位（塌了就不是替代路由了）",
   )
-  assert.equal(displayModelId("deepseek-v4-pro-external"), "marvis-core")
+  assert.equal(displayModelId("deepseek-v4-pro-external"), "marvis-deepseek-v4.1-flash-261017")
   assert.equal(displayModelId("deepseek-v4-pro-external"), DISPLAY_BY_SLOT["deepseek-v4-pro-external"])
 })
 
@@ -59,9 +59,19 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
   }
 })
 
-test("模型显示名统一包装为 marvis-*，不直接暴露上游模型名", () => {
+test("模型显示名是 marvis- 品牌前缀 + 真实模型名（小写连字符），能看出背后是什么模型", () => {
   for (const [slot, name] of Object.entries(DISPLAY_BY_SLOT)) {
-    assert.match(name, /^marvis-[a-z0-9-]+$/, `槽位 ${slot} 的显示名要用包装名：${name}`)
-    assert.doesNotMatch(name, /deepseek|hy[34]|hunyuan|qwen|claude|gpt/i, `槽位 ${slot} 的显示名暴露了上游模型名：${name}`)
+    assert.match(name, /^marvis-[a-z0-9.-]+$/, `槽位 ${slot} 的显示名格式不对：${name}`)
+    assert.doesNotMatch(name, /\s/, `槽位 ${slot} 的显示名不能带空白：${name}`)
   }
+  assert.equal(DISPLAY_BY_SLOT["hy4"], "marvis-hunyuan-hy4")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-h20"], "marvis-deepseek-v4.1-flash-h20")
+  assert.equal(DISPLAY_BY_SLOT["venus-vision-llm"], "marvis-qwen3-vision")
+})
+
+test("0.3.14 的纯代号包装名仍然归一（改名不打断已有路由/勾选）", () => {
+  assert.equal(canonicalModelId("marvis-ultra"), "hy4")
+  assert.equal(canonicalModelId("marvis-max"), "deepseek-v4.1-flash-h20")
+  assert.equal(canonicalModelId("marvis-vision"), "hunyuan-turbos-vision")
+  assert.equal(canonicalModelId("marvis-auto"), "main-auto")
 })

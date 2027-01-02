@@ -1,9 +1,9 @@
 # 腾讯 Marvis TENCENT · magpie 供应商插件
 
-**把腾讯 Marvis（应用宝 AI 助手）的 models 接进 [magpie](https://usemagpie.ai) / OpenCode —— 统一包装成 Marvis 系列模型名，不用 API key，用 QQ 或微信登录。**
+**把腾讯 Marvis（应用宝 AI 助手）的 models 接进 [magpie](https://usemagpie.ai) / OpenCode —— 统一显示成 `marvis-` 前缀 + 真实模型名，不用 API key，用 QQ 或微信登录。**
 
 ```
-多款模型    marvis-auto 自动路由 + Marvis 旗舰 / 极速 / 视觉系列
+多款模型    marvis-deepseek-v4.1-flash-auto 自动路由 + DeepSeek / 混元 / 视觉系列
 1M 上下文   七条主力（两条视觉是 32k）
 1000 万/天  一个号的计费 token；缓存免费、输入输出五折 ≈ 实际 2000 万–5000 万
 免 API key  QQ / 微信授权即用，登录态存在 ~/.config/magpie/plugin-auth.json
@@ -14,7 +14,7 @@
 ## 功能
 
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
-- **包装模型名** —— 模型列表统一显示成 `marvis-*` 产品名，不直接暴露上游模型名；上游槽位照旧按真实 id 路由
+- **包装模型名** —— 模型列表统一显示成 `marvis-` 前缀 + 真实模型名（如 `marvis-hunyuan-hy4`、`marvis-deepseek-v4.1-flash-h20`），既带 Marvis 品牌包装，又能一眼看出背后是什么模型；上游槽位照旧按真实 id 路由
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
 - **工具调用 + 识图** —— 2027-01-02 起上游 `/v1/chat/completions` 按请求形状校验：`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`。插件出网前统一走文本桥接：`system` 固定 `Hello`，你的 system 文本与完整工具目录折进首条 user 消息，历史 `tool_calls` / `tool` 结果摊平成文本；响应里的 `<tool_call>`（含未闭合块）还原成标准 `tool_calls`。满足形状后各真实模型槽位都恢复 200，流式逐片透传
 - **system 提示词可用** —— 调用方的 system / developer 文本会原样保留并折进首条 user 消息（上游只认 `system="Hello"`），不再需要官方 Marvis 模板前缀
@@ -24,25 +24,25 @@
 
 ## 模型
 
-**Marvis 系列模型** —— 统一包装成 `marvis-*` 显示名，不直接暴露上游模型名；登录后跟随平台目录上下架。
+**Marvis 系列模型** —— 显示名为 `marvis-` 品牌前缀 + 真实模型名；登录后跟随平台目录上下架。
 
 | 显示名 | 定位 | 上下文 | 工具 | 识图 |
 |---|---|---|---|---|
-| `marvis-auto` | 自动路由（推荐） | 1M | ✓ | ✓ |
-| `marvis-pro` | 专业均衡 | 1M | ✓ | ✓ |
-| `marvis-flash` | 轻快 | 1M | ✓ | ✓ |
-| `marvis-max` | 旗舰深度 | 1M | ✓ | ✓ |
-| `marvis-flash-lite` | 基础轻量 | 1M | ✓ | ✓ |
-| `marvis-ultra` | 旗舰通用 | 1M | ✓ | ✓ |
-| `marvis-fast` | 极速 | 1M | ✓ | ✓ |
-| `marvis-vision` | 视觉 | 32k | ✗ | ✓ |
-| `marvis-vision-lite` | 视觉轻量 | 32k | ✓ | ✓ |
+| `marvis-deepseek-v4.1-flash-auto` | 自动路由（推荐） | 1M | ✓ | ✓ |
+| `marvis-deepseek-v4.1-flash-1214` | 专业均衡 | 1M | ✓ | ✓ |
+| `marvis-deepseek-v4.1-flash-1017` | 轻快 | 1M | ✓ | ✓ |
+| `marvis-deepseek-v4.1-flash-h20` | 旗舰深度 | 1M | ✓ | ✓ |
+| `marvis-deepseek-v4-flash` | 基础轻量 | 1M | ✓ | ✓ |
+| `marvis-hunyuan-hy4` | 旗舰通用 | 1M | ✓ | ✓ |
+| `marvis-hunyuan-hy4-flash` | 极速 | 1M | ✓ | ✓ |
+| `marvis-hunyuan-vision-2.0` | 视觉 | 32k | ✗ | ✓ |
+| `marvis-qwen3-vision` | 视觉轻量 | 32k | ✓ | ✓ |
 
 三条要知道的：
 
-- **`marvis-auto` 是服务端自动路由** —— 按任务难度自动选择模型；要固定档位就选具体的 `marvis-*` 条目
-- **包装名不是上游 id** —— 发出去的 `model` 仍是上游槽位名；旧显示名（旧版的真实模型名）升级后仍会自动归一成对应槽位，老路由不受影响；另有 `marvis-core`（稳定备用）、`marvis-classic` / `marvis-lite`（兼容旧槽位）等条目
-- **优先选固定档位** —— 想要稳定输出就选 `marvis-max` / `marvis-pro` / `marvis-ultra` 等显式条目，不依赖自动路由的账号快照
+- **`marvis-deepseek-v4.1-flash-auto` 是服务端自动路由** —— 按任务难度自动选择模型；要固定档位就选具体的 `marvis-*` 条目
+- **包装名不是上游 id** —— 发出去的 `model` 仍是上游槽位名；旧显示名（含 0.3.14 的 `marvis-auto` / `marvis-ultra` 等纯代号）升级后仍会自动归一成对应槽位，老路由不受影响；另有 `marvis-deepseek-v4.1-flash-261017`（稳定备用）、`marvis-deepseek-v4-flash-260731` / `marvis-hunyuan-hy3`（兼容旧槽位）等条目
+- **优先选固定档位** —— 想要稳定输出就选 `marvis-deepseek-v4.1-flash-h20` / `marvis-deepseek-v4.1-flash-1214` / `marvis-hunyuan-hy4` 等显式条目，不依赖自动路由的账号快照
 
 > 全量目录以 `magpie plugin list` 为准；模型随平台上下架，这里只列当前实测在的。
 

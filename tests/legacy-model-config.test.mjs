@@ -158,8 +158,8 @@ test("旧数字下标 0..7 归一成真实显示名，apiId 保留槽位名", ()
     assert.equal(merged[key].id, key, `${key} 的 id 必须是真实显示名`)
     assert.equal(merged[key].name, key, `${key} 的 name 必须是真实显示名`)
   }
-  assert.equal(merged["marvis-auto"].apiId, "main-auto")
-  assert.equal(merged["marvis-vision"].apiId, "hunyuan-turbos-vision")
+  assert.equal(merged["marvis-deepseek-v4.1-flash-auto"].apiId, "main-auto")
+  assert.equal(merged["marvis-hunyuan-vision-2.0"].apiId, "hunyuan-turbos-vision")
 })
 
 test("旧槽位名 main-auto 归一成包装显示名，apiId 保留 main-auto", () => {
@@ -167,10 +167,10 @@ test("旧槽位名 main-auto 归一成包装显示名，apiId 保留 main-auto",
     "main-auto": { id: "main-auto", name: "main-auto", limit: { context: 2_000_000 } },
   })
   assert.equal(merged["main-auto"], undefined, "不能以槽位名作模型键")
-  const model = merged["marvis-auto"]
-  assert.ok(model, "main-auto 必须归一成 marvis-auto")
-  assert.equal(model.id, "marvis-auto")
-  assert.equal(model.name, "marvis-auto", "name 不能显示成槽位名")
+  const model = merged["marvis-deepseek-v4.1-flash-auto"]
+  assert.ok(model, "main-auto 必须归一成 marvis-deepseek-v4.1-flash-auto")
+  assert.equal(model.id, "marvis-deepseek-v4.1-flash-auto")
+  assert.equal(model.name, "marvis-deepseek-v4.1-flash-auto", "name 不能显示成槽位名")
   assert.equal(model.apiId, "main-auto")
 })
 
@@ -188,7 +188,7 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
     assert.notEqual(model.id, "main-auto", "id 不能是内部槽位名")
     assert.notEqual(model.name, "main-auto", "name 不能是内部槽位名")
   }
-  assert.equal(merged["marvis-auto"].apiId, "main-auto", "apiId 才允许是槽位名")
+  assert.equal(merged["marvis-deepseek-v4.1-flash-auto"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
 test("staticModels() / providerModels() 仍只有 8 个真实显示模型且 main-auto 不可见", () => {
@@ -238,9 +238,9 @@ test("用户字段优先：默认条目的用户值保留，没改的字段被�
       limit: { context: 2_000_000 },
     },
   })
-  const model = merged["marvis-auto"]
+  const model = merged["marvis-deepseek-v4.1-flash-auto"]
   assert.equal(model.name, "我的 V4.1 Flash", "自定义 name 保留")
-  assert.equal(model.id, "marvis-auto")
+  assert.equal(model.id, "marvis-deepseek-v4.1-flash-auto")
   assert.equal(model.limit.context, 2_000_000)
   assert.equal(typeof model.limit.output, "number", "用户没改的 output 不能被吃掉")
   assert.equal(model.apiId, "main-auto")
@@ -248,10 +248,10 @@ test("用户字段优先：默认条目的用户值保留，没改的字段被�
 
 test("自定义显示名只去掉首尾空白，不退回模型 id", () => {
   const merged = mergeModels(defaults, {
-    "marvis-lite": { id: "marvis-lite", name: "  我的模型  " },
+    "marvis-hunyuan-hy3": { id: "marvis-hunyuan-hy3", name: "  我的模型  " },
   })
-  assert.equal(merged["marvis-lite"].name, "我的模型")
-  assert.equal(merged["marvis-lite"].id, "marvis-lite")
+  assert.equal(merged["marvis-hunyuan-hy3"].name, "我的模型")
+  assert.equal(merged["marvis-hunyuan-hy3"].id, "marvis-hunyuan-hy3")
 })
 
 // ── 7. 首尾空白：归一 + 不泄漏槽位名（F1）────────────────────────
@@ -268,10 +268,10 @@ test("带首尾空白的 main-auto 归一成真实显示名，不露出槽位名
     assert.equal(merged["main-auto"], undefined, "不能以 main-auto 作为模型键")
     assert.equal(merged["main-auto "], undefined)
 
-    const model = merged["marvis-auto"]
-    assert.ok(model, `${JSON.stringify(key)} 必须归一成 marvis-auto`)
-    assert.equal(model.id, "marvis-auto")
-    assert.equal(model.name, "marvis-auto", "name 不能是 main-auto / 带空白")
+    const model = merged["marvis-deepseek-v4.1-flash-auto"]
+    assert.ok(model, `${JSON.stringify(key)} 必须归一成 marvis-deepseek-v4.1-flash-auto`)
+    assert.equal(model.id, "marvis-deepseek-v4.1-flash-auto")
+    assert.equal(model.name, "marvis-deepseek-v4.1-flash-auto", "name 不能是 main-auto / 带空白")
     assert.equal(model.apiId, "main-auto", "apiId 才保留上游槽位名")
     assert.equal(model.limit.context, 2_000_000, "用户改过的 context 必须保留")
     assert.equal(typeof model.limit.output, "number", "用户没改的 output 不能被吃掉")
@@ -288,7 +288,7 @@ test("二次合并幂等：带空白的主观配置不会在第二次合并里�
 
   assert.equal(once["main-auto"], undefined, "一次合并后就不能残留 main-auto 键")
   assert.equal(once["main-auto "], undefined, "一次合并后就不能残留带空白的键")
-  assert.ok(once["marvis-auto"], "main-auto 的空白变体必须已经归一到包装显示名")
+  assert.ok(once["marvis-deepseek-v4.1-flash-auto"], "main-auto 的空白变体必须已经归一到包装显示名")
   assert.ok(once["app-auto"], "app-auto 的空白变体按 trim 后的键保留")
   assert.equal(once["kimi-k2.5"], undefined, "denylist 的空白变体一次合并就删掉")
 
