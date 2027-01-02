@@ -16,10 +16,11 @@
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
 - **可读模型名** —— 模型列表直接用可读模型名（如 `Hy 4.1 Flash`、`Deepseek V4.1 Flash 1214`），不带 `marvis-` 前缀；上游槽位照旧按真实 id 路由
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
-- **工具调用 + 识图** —— 2027-01-02 起上游 `/v1/chat/completions` 按请求形状校验：`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`。插件出网前统一走文本桥接：`system` 固定 `Hello`，你的 system 文本与完整工具目录折进首条 user 消息，历史 `tool_calls` / `tool` 结果摊平成文本；响应里的 `<tool_call>`（含未闭合块）还原成标准 `tool_calls`。满足形状后各真实模型槽位都恢复 200，流式逐片透传
+- **工具调用 + 识图** —— 2027-01-02 起上游 `/v1/chat/completions` 按请求形状校验：`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`。插件出网前统一走文本桥接：`system` 固定 `Hello`，你的 system 文本与完整工具目录折进首条 user 消息，历史 `tool_calls` / `tool` 结果摊平成文本；响应里的 `<tool_call>` 还原成标准 `tool_calls`——兼容约定 JSON、`<tool_call name="…">` 命名标签、`<parameter>`、DSML 变体、未闭合块与只有开标签的残片，调用不丢、标记不漏进正文。满足形状后各真实模型槽位都恢复 200，流式逐片透传
+- **偶发回复自动重问** —— 上游只回 reasoning 就 stop（空回复）或过早以 `length` 截断时，桥接层用同一请求自动重问（保留已下发 reasoning、只发一次 finish），不用手动重试；重问失败仍按原样透出
 - **system 提示词可用** —— 调用方的 system / developer 文本会原样保留并折进首条 user 消息（上游只认 `system="Hello"`），不再需要官方 Marvis 模板前缀
 - **额度条准确** —— 读 `/v3/marvis_get_wallet` 的四个字段，空号就显示空
-- **多账号** —— 每个账号独立额度与冷却，额度耗尽按路由策略切号
+- **多账号** —— 每个账号独立额度，额度耗尽按路由策略切号；同一客户端设备只保留一个有效登录态（见下方登录说明）
 - **可换上游** —— `MARVIS_UPSTREAM_BASE_URL` 可指向本机网关或中转
 
 ## 模型
@@ -62,6 +63,12 @@
 
 登录态存在 `~/.config/magpie/plugin-auth.json`，多账号就是同一个文件里的多个条目。
 
+**设备要求（2027-01-02 实测）**：模型网关只接受**官方 Marvis 客户端真机设备**的身份（guid 与客户端 qimei36 成对）；插件虚拟设备即使在线注册了 qimei36 配对也会被 4100404 拒绝。因此：
+
+- 本机装了并登录过官方 Marvis 客户端时，QQ / 微信 / 手动粘贴登录会自动改用**客户端真机设备**（与「从本机 Marvis 导入」同一套身份）；同一设备只保留一个有效登录态，用插件登录**另一个账号**会顶掉旧号 / 客户端自己的登录，多账号请分设备。
+- 没有官方客户端时，登录会用虚拟设备，并在保存前注册配对 + 做一次真实最小请求校验；校验不过会直接报错、不保存这个注定 4100404 的账号，而不是存一个之后每次请求都失败的号。
+- 以前存过虚拟设备账号（guid 不是官方客户端设备）的，升级后第一次请求若仍遇 4100404，会在宿主里被标为登录失效；请删除该账号后重新登录，或改用「从本机 Marvis 导入」。
+
 ### 命令行
 
 ```bash
@@ -81,9 +88,9 @@ magpie plugin list
 
 **在 Marvis 客户端里也登录同一个号，会互相踢吗？** 会。`refresh` 会成对轮换 token，旧的立刻失效；同一账号只留一边。
 
-**报 `403 4100404` 风控？** 设备指纹没过：放一个 36 位 hex 的 `qimei36` 到 `native/qimei36.txt` 或环境变量 `MARVIS_QIMEI36`；多账号建议 `MARVIS_QIMEI36_MODE=openid`，每个号一套独立虚拟设备。不想联网申请就设 `MARVIS_QIMEI36_ONLINE=0`。
+**报 `403 4100404` 风控？** 设备身份没过：2027-01-02 起只有官方客户端真机设备（svid + 客户端 qimei36 成对）被接受。请优先用官方 Marvis 客户端登录后「从本机 Marvis 导入」，或直接点 QQ / 微信登录（检测到本机客户端时会自动用客户端设备，不再造虚拟设备死号）。需要手动指定指纹时可放 36 位 hex 的 qimei36 到 `native/qimei36.txt` 或环境变量 `MARVIS_QIMEI36`；不想联网申请配对可设 `MARVIS_QIMEI36_ONLINE=0`（虚拟设备登录时会被明确拒绝并给出提示）。
 
-**想走本机网关或中转？** 设 `MARVIS_UPSTREAM_BASE_URL`（要含版本路径，如 `http://127.0.0.1:18080/v1`），可选 `MARVIS_UPSTREAM_API_KEY` / `MARVIS_UPSTREAM_MODEL` / `MARVIS_UPSTREAM_ACCOUNT_HEADER` / `MARVIS_UPSTREAM_ACCOUNT_FIELD`。这条路径不发 Marvis 专用头，也不出 uskey。
+**想走本机网关或中转？** 设 `MARVIS_UPSTREAM_BASE_URL`（要含版本路径，如 `http://127.0.0.1:18080/v1`），可选 `MARVIS_UPSTREAM_API_KEY` / `MARVIS_UPSTREAM_MODEL` / `MARVIS_UPSTREAM_ACCOUNT_HEADER` / `MARVIS_UPSTREAM_ACCOUNT_FIELD`。这条路径按 OpenAI 兼容惯例原样转发（保留原生 system / tools，不做 Hello 文本桥接），不发 Marvis 专用头，也不出 uskey。
 
 **旧配置里的模型会不会断？** 不会。旧显示名（含 `marvis-*`）与旧数字下标 `0`…`14` 都归一成当前槽位；实测 400 的旧槽位（`kimi-k2.5`、`claude-*`、`gpt-5.4` 等）在**本地**直接 404，不出网、不拖累账号。
 

@@ -319,18 +319,78 @@ test("发给上游的 UA 必须是 Marvis agent 自己的那个（三形状都�
   }
 })
 
-test("4100404 风控 → 503 risk_blocked，文案指向 Beacon 现签而不是换出口", async () => {
+test("4100404 风控（虚拟设备）→ 401 risk_blocked + expired，文案指向官方客户端而不是 DLL", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 4100404, msg: "客户端通用错误:请求被风控拦截" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(res.status, 503, "风控是可重试语义，交给宿主重试")
+    assert.equal(res.status, 401, "虚拟设备被拒不是临时波动：标成登录态失效让宿主搁置账号，不再当 503 连打")
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "expired")
     const out = await res.json()
     assert.equal(out.error.code, "risk_blocked")
-    assert.match(out.error.message, /beacon_wrapper\.dll/, "要告诉用户缺的是官方 SDK，不是出口")
-    assert.match(out.error.message, /换账号没用/, "否则用户只会不停地换号")
+    assert.match(out.error.message, /虚拟设备/, "要说明是虚拟设备被拒")
+    assert.match(out.error.message, /官方 Marvis 客户端/, "给出真正能用的路")
+    assert.match(out.error.message, /从本机 Marvis 导入/, "给出替代登录方式")
+    assert.doesNotMatch(out.error.message, /beacon_wrapper\.dll/, "不能再误导用户去装官方 SDK DLL")
   } finally {
     s.restore()
+  }
+})
+
+test("4100404 风控（客户端真机设备齐全）→ 400 risk_blocked 非可重试，不标登录失效", async () => {
+  const prevGuid = process.env.MARVIS_CLIENT_GUID
+  const prevQimei = process.env.MARVIS_QIMEI36
+  process.env.MARVIS_CLIENT_GUID = "c".repeat(32)
+  process.env.MARVIS_QIMEI36 = "d".repeat(36)
+  const s = stubFetch(() => upstreamError(403, { code: 4100404, msg: "客户端通用错误:请求被风控拦截" }))
+  try {
+    const clientAuth = {
+      ...AUTH,
+      metadata: { ...AUTH.metadata, guid: "c".repeat(32) },
+    }
+    const loader = await loaderHook({}, {})(async () => clientAuth)
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 400, "400 不可重试；503 会被宿主退避连打 7 次")
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), null, "真机设备临时风控不能标成登录失效")
+    const out = await res.json()
+    assert.equal(out.error.code, "risk_blocked")
+    assert.match(out.error.message, /真机设备/)
+  } finally {
+    s.restore()
+    if (prevGuid === undefined) delete process.env.MARVIS_CLIENT_GUID
+    else process.env.MARVIS_CLIENT_GUID = prevGuid
+    if (prevQimei === undefined) delete process.env.MARVIS_QIMEI36
+    else process.env.MARVIS_QIMEI36 = prevQimei
+  }
+})
+
+test("4100404 风控（客户端设备但缺 qimei36）→ 401 risk_blocked + expired，提示补指纹", async () => {
+  const prevGuid = process.env.MARVIS_CLIENT_GUID
+  const prevQimei = process.env.MARVIS_QIMEI36
+  process.env.MARVIS_CLIENT_GUID = "e".repeat(32)
+  delete process.env.MARVIS_QIMEI36
+  const s = stubFetch(() => upstreamError(403, { code: 4100404, msg: "客户端通用错误:请求被风控拦截" }))
+  try {
+    // 用一个不会命中本机/缓存配对的 guid 以外的情况：把 guid 设成客户端 guid，但指纹取不到
+    const clientAuth = {
+      ...AUTH,
+      metadata: { ...AUTH.metadata, guid: "e".repeat(32) },
+    }
+    const loader = await loaderHook({}, {})(async () => clientAuth)
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 401)
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "expired")
+    const out = await res.json()
+    assert.equal(out.error.code, "risk_blocked")
+    assert.match(out.error.message, /qimei36/)
+  } finally {
+    s.restore()
+    if (prevGuid === undefined) delete process.env.MARVIS_CLIENT_GUID
+    else process.env.MARVIS_CLIENT_GUID = prevGuid
+    if (prevQimei === undefined) delete process.env.MARVIS_QIMEI36
+    else process.env.MARVIS_QIMEI36 = prevQimei
   }
 })
 

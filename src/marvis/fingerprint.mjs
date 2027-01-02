@@ -20,7 +20,12 @@
 //   反代拿另一个设备的 qimei36 配这个 guid → 4100404。
 //   ⇒ 会话绑在哪台设备，就用**那台设备**的 qimei36：
 //     · 会话是官方客户端的（guid == 注册表 svid）→ 用客户端真机指纹
+//       （取不到时回退到按该 guid 注册的在线配对 / 本机 SDK，别直接给空串）
 //     · 会话是反代自持的（插件登录时生成的 guid）→ 用按那个 guid 注册出来的 qimei36
+//
+// ⚠ 2027-01-02 实测：**虚拟设备对被上游 4100404 拒绝**（即便 qimei36 是按该 guid 注册的）。
+//   ⇒ 登录时优先用本机官方客户端真机设备（resolveLoginDevice），拿不到才走虚拟设备 +
+//     在线配对 + 可用性校验（见 login.mjs / hooks/methods.mjs）。
 //
 // DLL 不随仓库分发。桥的源码在 native/marvis_beacon_shim.c。
 //
@@ -42,8 +47,13 @@ import {
   macUskey,
 } from "./beacon-mac.mjs"
 import { mintUskey } from "./local-uskey.mjs"
-import { ensureQimei36Online, qimei36OnlineSync } from "./qimei-online.mjs"
-import { clientDeviceGuid } from "./virtual-device.mjs"
+import { newDeviceGuid } from "./device.mjs"
+import { qimei36OnlineSync } from "./qimei-online.mjs"
+import {
+  clientDeviceDisabled,
+  clientDeviceGuid,
+  virtualDeviceGuid,
+} from "./virtual-device.mjs"
 
 /** 与 beacon_shim 初始化用的 appKey / 版本。可用环境变量覆盖。 */
 const SHIM_APP_KEY = process.env.MARVIS_QIMEI_APPKEY || "0WIN06Y06DKV1IUQ"
@@ -105,6 +115,15 @@ const MAX_SCAN_FILE = 8 * 1024 * 1024
 
 /** 客户端真机 qimei36 的探测结果（记一次就够：客户端不会中途换指纹） */
 let clientQimeiCache = ""
+/** 已经探测过一遍但没找到（避免 authorize / 每次诊断都重扫客户端数据目录） */
+let clientQimeiProbed = false
+const QIMEI36_RE = /^[0-9a-f]{36}$/i
+
+/** 归一 / 校验 qimei36：只接受 36 位 hex，非法值当没有（不能拿去出票）。 */
+function cleanQimei(value) {
+  const v = String(value ?? "").trim()
+  return QIMEI36_RE.test(v) ? v.toLowerCase() : ""
+}
 
 function detectQimeiFromClient() {
   const roots = [process.env.APPDATA, process.env.LOCALAPPDATA, process.env.TEMP]
@@ -159,15 +178,22 @@ function detectQimeiFromClient() {
  * @returns {string} 36 位小写 hex；取不到返回空串
  */
 export function clientQimei36() {
-  if (clientQimeiCache) return clientQimeiCache
-  const env = String(process.env.MARVIS_QIMEI36 || "").trim()
+  // 环境变量每次现读（单测会在同一进程里来回改它）
+  const env = cleanQimei(process.env.MARVIS_QIMEI36)
   if (env) {
     clientQimeiCache = env
     return env
   }
+  // 显式禁用客户端真机身份 → 不把本机客户端的 qimei36 当可用指纹
+  if (clientDeviceDisabled()) return ""
+  // 显式覆盖客户端 guid（测试 / 特殊部署）：只认 MARVIS_QIMEI36 / native 文件，
+  // 不去扫真实客户端数据，避免把真机指纹配到另一个 guid 上。
+  const overriddenGuid = String(process.env.MARVIS_CLIENT_GUID ?? "").trim()
+  if (!overriddenGuid && clientQimeiCache) return clientQimeiCache
+  if (!overriddenGuid && clientQimeiProbed) return ""
   for (const name of ["qimei36.txt", "qimei.txt"]) {
     try {
-      const v = readFileSync(join(NATIVE_DIR, name), "utf8").trim()
+      const v = cleanQimei(readFileSync(join(NATIVE_DIR, name), "utf8"))
       if (v) {
         clientQimeiCache = v
         return v
@@ -176,15 +202,18 @@ export function clientQimei36() {
       /* 文件不存在就继续 */
     }
   }
+  if (overriddenGuid) return ""
+  clientQimeiProbed = true
   const fromClient = detectQimeiFromClient()
-  if (fromClient) {
-    clientQimeiCache = fromClient
-    return fromClient
+  const cleanFromClient = cleanQimei(fromClient)
+  if (cleanFromClient) {
+    clientQimeiCache = cleanFromClient
+    return cleanFromClient
   }
   const b = tryBeacon()
   if (b && typeof b.getQimei === "function") {
     try {
-      const v = String(b.getQimei() ?? "").trim()
+      const v = cleanQimei(b.getQimei())
       if (v) {
         clientQimeiCache = v
         return v
@@ -193,7 +222,123 @@ export function clientQimei36() {
       /* 取不到就算了 */
     }
   }
+  const fromShim = cleanQimei(shimQimei())
+  if (fromShim) {
+    clientQimeiCache = fromShim
+    return fromShim
+  }
   return ""
+}
+
+/** 清空指纹探测缓存（测试用）。 */
+export function resetFingerprintCaches() {
+  clientQimeiCache = ""
+  clientQimeiProbed = false
+  lastTicketSource = "none"
+}
+
+/**
+ * 尽量补全「客户端真机 qimei36」：先走 clientQimei36（env / 文件 / 客户端数据目录 /
+ * beacon napi / 已初始化的 shim）；仍为空且在 Bun 运行时下，再初始化官方 C 桥取一次。
+ * 只在**登录 / 诊断**路径调用（本地操作，不联网），不要在每请求热路径上调用。
+ *
+ * @returns {Promise<string>} 36 位 hex 或空串
+ */
+export async function warmClientQimei() {
+  if (clientDeviceDisabled()) return ""
+  const hit = clientQimei36()
+  if (hit) return hit
+  // 显式覆盖客户端 guid 时只认 env / native 文件，不拿本机真实指纹去配假 guid
+  if (String(process.env.MARVIS_CLIENT_GUID ?? "").trim()) return ""
+  if (process.versions?.bun) {
+    try {
+      if (await shimInit(SHIM_APP_KEY, SHIM_APP_VERSION)) {
+        const q = cleanQimei(shimQimei())
+        if (q) {
+          clientQimeiCache = q
+          return q
+        }
+      }
+    } catch {
+      /* 取不到就当没有 */
+    }
+  }
+  return ""
+}
+
+/**
+ * 解析账号这一次该带的 qimei36，并说明来源（describeDevice 用）。
+ *
+ * 回退链（**不跨设备**）：
+ *   · guid == 客户端设备 guid 时：
+ *       客户端真机指纹（clientQimei36：env → native/qimei36.txt → 客户端数据目录 → beacon）
+ *       → 按该 guid 注册的在线配对 → 显式 env → mac / shim / beacon（同一台真机的其它来源）
+ *       ⚠ 客户端指纹探测失败时**不能直接给空串**：已注册的配对仍然可用（测试要求）。
+ *   · 其它 guid（虚拟设备）：只认按该 guid 注册的在线配对 → 显式 env；绝不借别的设备的指纹。
+ *   · 没 guid：旧版按 openid 的在线配对 → env → mac / shim / beacon。
+ *
+ * @param {{ guid?: string, openid?: string, login_openid?: string }} [acct]
+ * @returns {{ value: string, source: "client"|"pairing"|"env"|"legacy-openid"|"mac"|"shim"|"beacon"|"none" }}
+ */
+function resolveQimei(acct = {}) {
+  const guid = String(acct?.guid ?? "").trim().toLowerCase()
+  // 兼容两种传法：协议层传 openid，旧调用点传 login_openid
+  const openid = String(acct?.openid ?? acct?.login_openid ?? "")
+  const env = cleanQimei(process.env.MARVIS_QIMEI36)
+  const fromMac = () => (process.platform === "darwin" && macAvailable() ? cleanQimei(macQimei()) : "")
+  const fromShim = () => cleanQimei(shimQimei())
+  const fromBeacon = () => {
+    const b = tryBeacon()
+    if (!b) return ""
+    try {
+      return cleanQimei(b.getQimei())
+    } catch {
+      return ""
+    }
+  }
+
+  if (guid) {
+    const clientGuid = clientDeviceGuid()
+    const isClientDevice = Boolean(clientGuid && guid === clientGuid)
+    if (isClientDevice) {
+      // 会话是官方客户端那台的 → 优先用客户端真机指纹
+      const q = clientQimei36()
+      if (q) return { value: q, source: "client" }
+    }
+    // 按这个 guid 注册出来的在线配对（客户端指纹取不到时的合理回退）
+    const paired = qimei36OnlineSync(openid, guid)
+    if (paired) return { value: paired, source: "pairing" }
+    // 显式指定（运维指定 / 单测）
+    if (env) return { value: env, source: "env" }
+    if (isClientDevice) {
+      // 同一台真机设备的其它指纹来源（只在客户端 guid 下允许）
+      const fromMacQ = fromMac()
+      if (fromMacQ) return { value: fromMacQ, source: "mac" }
+      const fromShimQ = fromShim()
+      if (fromShimQ) return { value: fromShimQ, source: "shim" }
+      const fromBeaconQ = fromBeacon()
+      if (fromBeaconQ) return { value: fromBeaconQ, source: "beacon" }
+    }
+    // ⚠ 没有配对就**不返回别的设备的 qimei36** —— 宁可没票，
+    //   也不能拿一个对不上的 qimei36 出票（必然被判设备指纹异常 4100404）。
+    return { value: "", source: "none" }
+  }
+
+  if (openid) {
+    // 旧版遗留：按 openid 存的在线虚拟设备（没有 guid 的调用方）
+    const legacy = qimei36OnlineSync(openid)
+    if (legacy) return { value: legacy, source: "legacy-openid" }
+    if (env) return { value: env, source: "env" }
+  } else if (env) {
+    return { value: env, source: "env" }
+  }
+  const fromMacQ = fromMac()
+  if (fromMacQ) return { value: fromMacQ, source: "mac" }
+  const fromShimQ = fromShim()
+  if (fromShimQ) return { value: fromShimQ, source: "shim" }
+  const fromBeaconQ = fromBeacon()
+  if (fromBeaconQ) return { value: fromBeaconQ, source: "beacon" }
+  return { value: "", source: "none" }
 }
 
 /**
@@ -206,46 +351,94 @@ export function clientQimei36() {
  * @returns {string} 真值或空串
  */
 export function qimei36(acct = {}) {
-  const guid = String(acct?.guid ?? "").trim()
-  // 兼容两种传法：协议层传 openid，旧调用点传 login_openid
-  const openid = String(acct?.openid ?? acct?.login_openid ?? "")
-  const env = String(process.env.MARVIS_QIMEI36 || "").trim()
-  if (guid) {
-    const clientGuid = clientDeviceGuid()
-    if (clientGuid && guid === clientGuid) {
-      // 会话是从官方客户端导入的 → 设备就是**客户端那台** → 必须用客户端真机指纹
-      const q = clientQimei36()
-      if (q) return q
-    } else {
-      // 反代自持的设备 → 用**按这个 guid 注册出来**的那一个
-      const paired = qimei36OnlineSync(openid, guid)
-      if (paired) return paired
-      // 显式指定（运维指定 / 单测）
-      if (env) return env
-      // ⚠ 没有配对的那个就**不返回别的设备的 qimei36** —— 宁可没票，
-      //   也不能拿一个对不上的 qimei36 出票（必然被判设备指纹异常 4100404）。
-      return ""
-    }
-  } else if (openid) {
-    // 旧版遗留：按 openid 存的在线虚拟设备（没有 guid 的调用方）
-    const legacy = qimei36OnlineSync(openid)
-    if (legacy) return legacy
-    if (env) return env
-  } else if (env) {
-    return env
+  return resolveQimei(acct).value
+}
+
+/**
+ * 登录时该把 token 绑到哪台设备（**只在本机做判断，不联网**）。
+ *
+ * 策略（2027-01-02 实测后的取舍）：
+ *   1. 本机检测到官方客户端设备（注册表 svid，`clientDeviceGuid()` 非空）
+ *      → 用**客户端真机 guid**（与「从本机 Marvis 导入」一致）。上游只认这种真机配对；
+ *        若这个 guid 读不到 qimei36，登录会在 `ensureLoginDeviceUsable()` 明确报错并
+ *        提示打开客户端 / 设 MARVIS_QIMEI36，**不会**退回注定 4100404 的虚拟设备。
+ *      ⚠ 代价：同一台客户端设备只有一个有效登录态 —— 用插件登录**另一个账号**会把
+ *        旧账号/客户端自己顶掉（401）；同一个账号重新登录通常只是续期。多账号请分设备。
+ *   2. 完全没有客户端设备 → 用新的随机虚拟 guid；登录成功后由
+ *      `ensureLoginDeviceUsable()` 注册 qimei 配对并做真实可用性校验（失败不落盘账号）。
+ *
+ * ⚠ authorize() 会调用本函数：只做一次本地 reg 查询（结果缓存），**不扫描/不联网**。
+ *
+ * @returns {Promise<{ guid: string, kind: "client"|"virtual" }>}
+ */
+export async function resolveLoginDevice() {
+  if (!clientDeviceDisabled()) {
+    const guid = clientDeviceGuid()
+    if (guid) return { guid, kind: "client" }
   }
-  if (process.platform === "darwin" && macAvailable()) {
-    const fromMac = macQimei()
-    if (fromMac) return fromMac
+  return { guid: newDeviceGuid(), kind: "virtual" }
+}
+
+/**
+ * 设备诊断（给 loader 的 4100404 文案 / 排障用）—— **不含 token / openid 明文**，
+ * 也不包含 qimei36 本身。
+ *
+ * @param {{ guid?: string, openid?: string, login_openid?: string, metadata?: { guid?: string, openid?: string } }} [acct]
+ * @returns {{
+ *   guid: string, deviceKind: "client"|"virtual"|"none", isClientDevice: boolean,
+ *   hasQimei: boolean, qimeiSource: string, hasRegisteredPairing: boolean,
+ *   ticketSource: string, canMintLocal: boolean, localTicketEnabled: boolean,
+ *   isDeterministicVirtualGuid: boolean, advice: string
+ * }}
+ */
+export function describeDevice(acct = {}) {
+  const guid = String(acct?.guid ?? acct?.metadata?.guid ?? "").trim().toLowerCase()
+  const openid = String(acct?.openid ?? acct?.login_openid ?? acct?.metadata?.openid ?? "")
+  const clientGuid = clientDeviceGuid()
+  const isClientDevice = Boolean(guid && clientGuid && guid === clientGuid)
+  const { value: qimei, source: qimeiSource } = resolveQimei(acct)
+  const hasQimei = Boolean(qimei)
+  const hasRegisteredPairing = Boolean(guid && qimei36OnlineSync(openid, guid))
+  const deviceKind = !guid ? "none" : isClientDevice ? "client" : "virtual"
+  const isDeterministicVirtualGuid = Boolean(guid && openid && guid === virtualDeviceGuid(openid))
+  const localTicketEnabled = process.env.MARVIS_USKEY_LOCAL !== "0"
+  const canMintLocal = hasQimei && localTicketEnabled
+
+  let advice
+  if (!guid) {
+    advice = "账号缺少设备 guid：请求无法通过设备校验；请删除该账号后重新登录。"
+  } else if (isClientDevice && !hasQimei) {
+    advice =
+      "账号绑定的是本机官方客户端设备，但读不到它的 qimei36（客户端未登录 / 数据目录读不到）；" +
+      "请打开并登录 Marvis 客户端，或设置 MARVIS_QIMEI36 / 放置 native/qimei36.txt 后重试。"
+  } else if (isClientDevice) {
+    advice =
+      "设备是本机官方客户端真机（guid 与 qimei36 成对）。若仍 4100404，问题多半不在设备配对：" +
+      "请确认 qimei36 来自这台设备（不是从别处拷来的 MARVIS_QIMEI36 / qimei36.txt），" +
+      "并检查这次请求的 uskey 出票与请求头形态。"
+  } else if (hasQimei) {
+    advice =
+      "账号绑定的是插件虚拟设备（guid 不是本机官方客户端设备）。实测上游会以 4100404 拒绝虚拟设备" +
+      "（即使已注册 qimei36 配对）。请删除该账号并重新登录：本机有官方客户端时会自动改用客户端真机设备，" +
+      "或直接用「从本机 Marvis 导入」。"
+  } else {
+    advice =
+      "账号绑定的是插件虚拟设备，且没有注册 qimei36 配对（只能发随机 uskey → 4100404）。" +
+      "请删除该账号并重新登录（本机有官方客户端时会自动改用真机设备），或改用「从本机 Marvis 导入」。"
   }
-  const fromShim = shimQimei()
-  if (fromShim) return fromShim
-  const b = tryBeacon()
-  if (!b) return ""
-  try {
-    return String(b.getQimei() ?? "")
-  } catch {
-    return ""
+
+  return {
+    guid,
+    deviceKind,
+    isClientDevice,
+    hasQimei,
+    qimeiSource,
+    hasRegisteredPairing,
+    ticketSource: lastTicketSource,
+    canMintLocal,
+    localTicketEnabled,
+    isDeterministicVirtualGuid,
+    advice,
   }
 }
 

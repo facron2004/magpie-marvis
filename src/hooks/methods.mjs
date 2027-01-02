@@ -24,8 +24,17 @@
 //   由 Node 带 guid 换**唯一那一次**。`body` 恒为空 —— 没有「回调页正文」这回事。
 
 import { PROVIDER, LOGIN_TYPE } from "../context.mjs"
-import { authorizeUrl, parseCallback, deviceGuid, pastedInputOf, stateOf, extractCode } from "../marvis/login.mjs"
+import {
+  authorizeUrl,
+  parseCallback,
+  deviceGuid,
+  pastedInputOf,
+  stateOf,
+  extractCode,
+  ensureLoginDeviceUsable,
+} from "../marvis/login.mjs"
 import { createDeviceRegistry, newDeviceGuid, stateOfUrl } from "../marvis/device.mjs"
+import { resolveLoginDevice } from "../marvis/fingerprint.mjs"
 import { openIsolatedLogin, findBrowser } from "../marvis/browser.mjs"
 import { resolveAccount } from "../account-name.mjs"
 import { importFromDesktop, desktopAvailable } from "../marvis/desktop.mjs"
@@ -46,6 +55,25 @@ const pendingDevices = createDeviceRegistry()
  * 仍然一次性：同一条回调地址换过一次就作废。
  */
 const pendingManual = createDeviceRegistry({ ttlMs: 30 * 60_000 })
+
+/**
+ * 选这次登录要绑定的设备 guid（本地探测，不联网；决定必须与换取请求带的一致）。
+ *
+ * 2027-01-02 实测：只有官方客户端真机设备（svid + 客户端 qimei36）会被上游接受；
+ * 插件虚拟设备（哪怕按 guid 注册了 qimei36）一律 4100404。
+ *   · 本机有官方客户端真机配对 → 用客户端 guid（与 desktop 导入同一台设备）；
+ *   · 没有 → 新随机虚拟 guid，callback 里再注册 qimei 配对 + 做真实可用性校验。
+ *
+ * ⚠ 同一客户端设备只保留一个有效登录态：用插件登录**另一个账号**会顶掉旧号/客户端自己；
+ *   同一账号重登通常只是续期。多账号请分设备（详见 virtual-device.mjs）。
+ */
+async function loginDevice() {
+  try {
+    return await resolveLoginDevice()
+  } catch {
+    return { guid: newDeviceGuid(), kind: "virtual" }
+  }
+}
 
 /** 回调地址判据：跳到 marvis_oauth 且带 code= */
 const CALLBACK = /marvis_client_login\/marvis_oauth\?[^#]*\bcode=/i
@@ -123,8 +151,9 @@ function oauthLogin(loginType, label, instructions) {  return {
     type: "oauth",
     label,
     async authorize() {
-      // ⚠ 每个账号一个独立 guid，而不是共用本机 svid —— 否则新号登录会把旧号顶掉
-      const guid = newDeviceGuid()
+      // 优先用本机官方客户端真机设备（svid + qimei36）；拿不到才用虚拟 guid
+      const device = await loginDevice()
+      const guid = device.guid
       const url = authorizeUrl(loginType, guid)
       // 用 QQ/微信 回传的 state 关联这次登录与 guid（WX 的 state 本身就是 guid）
       const state = stateOfUrl(url) || guid
@@ -170,8 +199,13 @@ function oauthLogin(loginType, label, instructions) {  return {
           try {
             // ⚠ guid 必须是**这次登录生成的那个**：token 会绑定到它
             acct = await parseCallback(callbackUrl, body, { loginType, guid: virtualGuid })
-            acct = await withProfile({ ...acct, guid: virtualGuid }, loginType)
+            const effectiveLoginType = acct.loginType ?? LOGIN_TYPE[loginType] ?? "1"
+            // 设备就绪校验：虚拟设备注册 qimei 配对 + 真实可用性校验；失败抛错 → 宿主不落盘坏账号
+            await ensureLoginDeviceUsable({ ...acct, guid: virtualGuid, loginType: effectiveLoginType })
+            acct = await withProfile({ ...acct, guid: virtualGuid, loginType: effectiveLoginType }, loginType)
           } catch (err) {
+            // 设备类错误原样抛出（文案已含处理建议，不要混入回调拦截提示）
+            if (String(err?.code ?? "").startsWith("device_")) throw err
             const msg = String(err?.message ?? err)
             // -109 = 参数检查没过（不该再出现；出现就是真 bug，别让用户误以为是 code 过期）
             const paramHint = /-109|RC_PARAMS_INVALID/.test(msg) ? PARAM_HINT : ""
@@ -201,7 +235,9 @@ function manualPasteLogin(loginType, label, instructions) {
     type: "oauth",
     label,
     async authorize() {
-      const guid = newDeviceGuid()
+      // 优先用本机官方客户端真机设备（svid + qimei36）；拿不到才用虚拟 guid
+      const device = await loginDevice()
+      const guid = device.guid
       const url = authorizeUrl(loginType, guid)
       pendingManual.remember(stateOfUrl(url) || guid, guid)
       return {
@@ -233,8 +269,12 @@ function manualPasteLogin(loginType, label, instructions) {
             throw new Error("登录流程已失效（找不到这次登录的设备标识）。请重新点一次登录。")
           }
           try {
-            const acct = await withProfile(await parseCallback(pasted, "", { loginType, guid }), loginType)
-            return authOf({ ...acct, guid, loginType: acct.loginType ?? LOGIN_TYPE[loginType] ?? "1" })
+            const exchanged = await parseCallback(pasted, "", { loginType, guid })
+            const effectiveLoginType = exchanged.loginType ?? LOGIN_TYPE[loginType] ?? "1"
+            // 设备就绪校验：虚拟设备注册 qimei 配对 + 真实可用性校验；失败抛错 → 宿主不落盘坏账号
+            await ensureLoginDeviceUsable({ ...exchanged, guid, loginType: effectiveLoginType })
+            const acct = await withProfile({ ...exchanged, guid, loginType: effectiveLoginType }, loginType)
+            return authOf({ ...acct, guid, loginType: effectiveLoginType })
           } catch (err) {
             // 换取失败（网络/上游抖动/上游临时错误）：把 state→guid 放回去，允许同一条回调地址重试
             pendingManual.remember(state, guid)
