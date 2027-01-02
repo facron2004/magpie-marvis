@@ -290,7 +290,7 @@ test("stabilizeNativeToolStream：健康多工具乱序分片不触发补发、i
   assert.equal(p.doneCount, 1)
 })
 
-test("stabilizeNativeToolStream：补发全部失败 → 发标准 error 帧 + [DONE]，绝不发半截 tool_calls", async () => {
+test("stabilizeNativeToolStream：补发全部失败 → 发非空明确提示文本 + 单次 stop/[DONE]，绝不发半截 tool_calls 或空响应", async () => {
   const raw = sse(tcFrame([{ index: 0, id: "c1", type: "function", function: { name: "apply_patch", arguments: '{"justification":"半截"' } }])) +
     sse({ id: "chat-g1", model: "default", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })
   const out = await stabilizeNativeToolStream(sseResponse(raw), {
@@ -301,8 +301,9 @@ test("stabilizeNativeToolStream：补发全部失败 → 发标准 error 帧 + [
   }).text()
   const p = parseOutSse(out)
   assert.equal(p.calls.length, 0, "补发失败绝不向客户端下发损坏的 tool_calls")
-  assert.equal(p.finishReasons.length, 0)
-  assert.equal(p.errors.length, 1)
+  assert.ok(p.contents.join("").trim().length > 10, "补发全败时应给非空明确提示文本，避免 DSH EMPTY_RESPONSE 5 连败")
+  assert.deepEqual(p.finishReasons, ["stop"])
+  assert.equal(p.errors.length, 0)
   assert.equal(p.doneCount, 1)
 })
 

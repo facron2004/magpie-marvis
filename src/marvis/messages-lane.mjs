@@ -15,8 +15,11 @@
 //   · 非流式响应 `content-type` 是 `text/plain`（body 为 OpenAI `chat.completion` JSON，顶层多 `code:0`、`model:"default"`）；
 //     流式是标准 SSE `chat.completion.chunk`（usage 帧自带，即使不传 `stream_options`）。
 
+import { extractBridgedToolCalls } from "./tool-bridge.mjs"
+
 export const NATIVE_MESSAGES_SLOTS = Object.freeze(["qwen-memory-compression-int8", "observation-compress-model"])
 export const NATIVE_PRIMARY_SLOT = NATIVE_MESSAGES_SLOTS[0]
+
 
 const OBSERVATION_MIN_MAX_TOKENS = 4096
 
@@ -317,9 +320,152 @@ export function validateNativeToolCalls(toolCalls, requiredMap) {
   return { ok: true, reason: "", calls: out }
 }
 
+// ── 空回复 / 正文 <tool_call> 防吞与自愈（0.3.26 新增） ───────────────────
+//
+// 实测根因（2027-01-02 22:43:49–22:44:17 真机会话 session-e6efbb89 turn 14 step 18）：
+//   模型在命中缓存前缀下退化输出 <tool_call> 标签碎片（4~6 个 completion tokens），上游 /v1/messages 把它当
+//   普通 content 返回（content:"<tool_call>" + finish_reason:"stop", matched_stop:248046）。插件原样转发后，
+//   Magpie 网关 textcalls.go 的 #823 规则把「只有标签无合法调用」的文本吞掉，只给 DSH 发空 delta + stop，
+//   导致 DSH 报 "returned a completed response with no content"（EMPTY_RESPONSE）并 5 连败。
+// 防线：正文里的工具标记在进入 Magpie 前截留；能本地还原成合法 tool_calls 的直接还原；不能还原或为空白时
+// 自动非流式跨槽补问；所有补问均失败则返回明确非空提示文本，绝不向客户端发「空正文 + 无工具调用 + stop」。
+
+export const NATIVE_EMPTY_FALLBACK_TEXT =
+  "[Marvis 提示：上游本轮返回了空回复或不完整的工具标签（插件已自动非流式换槽补问仍为空，非密钥失效）。请重发一次指令或切换其他模型槽位。]"
+
+// 与 Magpie textcalls.go 的 textCallMarks（<tool_call> / <invoke name= / <function_calls> / <minimax:tool_call>）+ DSML 对齐
+const NATIVE_TOOL_MARK_SRC = "<\\/?(?:tool_?call|invoke\\s+name=|function_calls\\b|minimax:tool_call\\b)|<[|｜]{1,2}\\s*DSML"
+
+const PARTIAL_OPENER_PREFIXES = (() => {
+  const bases = ["<tool_call", "<toolcall", "</tool_call", "</toolcall", "<invoke name=", "<function_calls", "<minimax:tool_call", "<|dsml", "<｜dsml"]
+  const set = new Set()
+  for (const b of bases) {
+    for (let i = 1; i < b.length; i += 1) set.add(b.slice(0, i))
+  }
+  return [...set].sort((a, b) => b.length - a.length)
+})()
+
+function partialOpenerSuffixLen(s) {
+  const tail = String(s || "").slice(-24).toLowerCase()
+  if (!tail.includes("<")) return 0
+  for (const p of PARTIAL_OPENER_PREFIXES) {
+    if (tail.endsWith(p)) return p.length
+  }
+  return 0
+}
+
+/** 给残余工具标记插入 U+200B 零宽空格（同 tool-bridge escapeResidualToolMarkup），使 Magpie textcalls 不再匹配 */
+export function escapeNativeToolMarks(text) {
+  const s = String(text ?? "")
+  if (!s.includes("<")) return s
+  return s.replace(new RegExp(NATIVE_TOOL_MARK_SRC, "gi"), (m) => `<\u200B${m.slice(1)}`)
+}
+
+/** 文本是否只有标签/标记碎片而没有实质可读文字（如 "<tool_call>" 或 "<tool_call>\n</tool_call>"） */
+export function isTagOnlyToolMarkup(text) {
+  const s = String(text ?? "")
+  if (!s.trim()) return true
+  const noTags = s.replace(/<\/?[^>]*>/g, "").replace(/<[^>]*$/g, "")
+  return noTags.replace(/[\s<>/|｜\-_:=*'"\\[\](){}]/g, "").length === 0
+}
+
+function normalizeResolveCtx(ctx = {}) {
+  const requiredMap = ctx.requiredMap instanceof Map ? ctx.requiredMap : buildToolRequiredMap(ctx.tools)
+  const tools = Array.isArray(ctx.tools) ? ctx.tools : []
+  let allowedToolNames
+  if (ctx.allowedToolNames instanceof Set && ctx.allowedToolNames.size > 0) {
+    allowedToolNames = ctx.allowedToolNames
+  } else {
+    allowedToolNames = new Set()
+    for (const t of tools) {
+      const name = String(t?.function?.name ?? t?.name ?? "").trim()
+      if (name) allowedToolNames.add(name)
+    }
+  }
+  return { requiredMap, tools, allowedToolNames }
+}
+
+/** 已有合法 tool_calls 时，清洗前导/伴随正文里的工具调用块与残余标签（防 Magpie 二次解析） */
+function cleanLeftoverContent(rawContent, rctx) {
+  const s = typeof rawContent === "string" ? rawContent : ""
+  if (!s.trim()) return null
+  if (!new RegExp(NATIVE_TOOL_MARK_SRC, "i").test(s)) return s
+  const ex = extractBridgedToolCalls(s, rctx.allowedToolNames, {
+    format: "xml",
+    tools: rctx.tools,
+    allowBareJsonToolCall: true,
+  })
+  const leftover = typeof ex.content === "string" ? ex.content : ""
+  if (!leftover.trim() || isTagOnlyToolMarkup(leftover)) return null
+  return escapeNativeToolMarks(leftover)
+}
+
 /**
- * 原生通道流式稳定器：实时转发 content/reasoning，聚合校验 tool_calls，坏了经 options.recover 非流式补发。
- * options: { model, requiredMap, recover: async ({attempt, currentSlot, reason}) => ({toolCalls, finishReason, usage, slot})|null, maxRecoveries }
+ * 统一评估一次原生完成结果（纯函数，流式收尾与非流式出口共用）：
+ * 返回：
+ *   { kind: "tools", toolCalls, content, finishReason: "tool_calls" } —— 有合法完整工具调用可下发
+ *   { kind: "text", content, finishReason } —— 有非空安全正文可下发（已做零宽保护）
+ *   { kind: "passthrough_filter", finishReason: "content_filter" } —— 内容过滤原样透传，不重问
+ *   { kind: "recover", reason } —— 空回复/裸标签/参数损坏，需要调用方非流式补问
+ */
+export function resolveNativeCompletion(candidate, ctx = {}) {
+  const rctx = normalizeResolveCtx(ctx)
+  const finish = typeof candidate?.finishReason === "string" ? candidate.finishReason : ""
+  if (finish === "content_filter") return { kind: "passthrough_filter", finishReason: "content_filter" }
+
+  const tcs = Array.isArray(candidate?.toolCalls) ? candidate.toolCalls : []
+  if (tcs.length > 0) {
+    const v = validateNativeToolCalls(tcs, rctx.requiredMap)
+    if (v.ok && v.calls.length > 0 && finish !== "length") {
+      return {
+        kind: "tools",
+        toolCalls: v.calls,
+        content: cleanLeftoverContent(candidate?.content, rctx),
+        finishReason: "tool_calls",
+      }
+    }
+    return {
+      kind: "recover",
+      reason: finish === "length" ? "finish_reason=length on tool_calls" : `native tool_calls invalid: ${v.reason}`,
+    }
+  }
+
+  const rawContent = typeof candidate?.content === "string" ? candidate.content : ""
+  if (!rawContent.trim()) return { kind: "recover", reason: "empty content and no tool_calls" }
+
+  if (new RegExp(NATIVE_TOOL_MARK_SRC, "i").test(rawContent)) {
+    const ex = extractBridgedToolCalls(rawContent, rctx.allowedToolNames, {
+      format: "xml",
+      tools: rctx.tools,
+      allowBareJsonToolCall: true,
+    })
+    if (Array.isArray(ex.toolCalls) && ex.toolCalls.length > 0) {
+      const ev = validateNativeToolCalls(ex.toolCalls, rctx.requiredMap)
+      if (ev.ok && ev.calls.length > 0) {
+        return {
+          kind: "tools",
+          toolCalls: ev.calls,
+          content: cleanLeftoverContent(ex.content, rctx),
+          finishReason: "tool_calls",
+        }
+      }
+    }
+    if (isTagOnlyToolMarkup(rawContent)) {
+      return { kind: "recover", reason: "tag-only tool markup in content without valid call" }
+    }
+    return { kind: "text", content: escapeNativeToolMarks(rawContent), finishReason: finish === "length" ? "length" : "stop" }
+  }
+
+  return { kind: "text", content: rawContent, finishReason: finish === "length" ? "length" : (finish && finish !== "tool_calls" ? finish : "stop") }
+}
+
+/**
+ * 原生通道流式稳定器：
+ *  - content 正常文本实时下发（仅保留未闭合标记前缀尾巴防跨 chunk 标签外漏）；
+ *  - 一旦检测到 <tool_call> 等完整起始标记，立即截留该标记起的后续正文不外发；
+ *  - tool_calls 分片聚合、校验 required、长度截断、去重；最终经 resolveNativeCompletion 统一判定；
+ *  - 结果为 recover 时调 options.recover 非流式补问（可拿回合法 toolCalls 或干净 text content）；
+ *  - 全部失败返回 NATIVE_EMPTY_FALLBACK_TEXT，绝不给客户端发空响应或半截 JSON。
  */
 export function stabilizeNativeToolStream(response, options = {}) {
   if (!response?.body) return response
@@ -327,7 +473,7 @@ export function stabilizeNativeToolStream(response, options = {}) {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
 
-  const requiredMap = options.requiredMap instanceof Map ? options.requiredMap : new Map()
+  const rctx = normalizeResolveCtx(options)
   const maxRecoveries = Number.isFinite(options.maxRecoveries) ? Math.max(0, options.maxRecoveries) : 2
   let activeModel = typeof options.model === "string" ? options.model : ""
 
@@ -344,6 +490,10 @@ export function stabilizeNativeToolStream(response, options = {}) {
   let closed = false
   let pulling = false
 
+  let allContent = ""
+  let emittedOffset = 0
+  let toolMarkupBlocked = false
+
   const baseFields = (obj) => ({
     id: obj.id || chatId || "chatcmpl-native",
     object: "chat.completion.chunk",
@@ -355,7 +505,6 @@ export function stabilizeNativeToolStream(response, options = {}) {
     const fn = tc.function && typeof tc.function === "object" ? tc.function : {}
     let key = Number.isInteger(tc.index) ? String(tc.index) : "_default"
     let entry = entryByKey.get(key)
-    // 防御上游把两个不同工具（不同 tool_call id）复用同一个 index：另开槽位避免拼接出四不像 JSON
     if (entry && tc.id && entry.id && String(tc.id) !== entry.id) {
       key = `${key}#${(collisionSeq += 1)}`
       entry = entryByKey.get(key)
@@ -367,7 +516,6 @@ export function stabilizeNativeToolStream(response, options = {}) {
     }
     if (tc.id && !entry.id) entry.id = String(tc.id)
     if (tc.type) entry.type = String(tc.type)
-    // 兼容 name 按片段增量下发、或每帧重复全名两种实现
     if (fn.name && fn.name !== entry.name) entry.name += String(fn.name)
     if (typeof fn.arguments === "string" && fn.arguments) entry.parts.push(fn.arguments)
   }
@@ -384,13 +532,35 @@ export function stabilizeNativeToolStream(response, options = {}) {
       const delta = ch.delta && typeof ch.delta === "object" ? ch.delta : {}
       if (ch.finish_reason) lastFinishReason = String(ch.finish_reason)
 
-      const cleanDelta = { ...delta }
-      delete cleanDelta.tool_calls
-      if (Object.keys(cleanDelta).length > 0) {
+      const outDelta = { ...delta }
+      delete outDelta.tool_calls
+
+      if (typeof delta.content === "string") {
+        allContent += delta.content
+        let contentEmittedStr = ""
+        if (!toolMarkupBlocked) {
+          const windowStr = allContent.slice(emittedOffset)
+          const m = new RegExp(NATIVE_TOOL_MARK_SRC, "i").exec(windowStr)
+          if (m) {
+            const preLen = m.index
+            if (preLen > 0) contentEmittedStr = windowStr.slice(0, preLen)
+            toolMarkupBlocked = true
+          } else {
+            const holdLen = partialOpenerSuffixLen(windowStr)
+            const emitLen = windowStr.length - holdLen
+            if (emitLen > 0) contentEmittedStr = windowStr.slice(0, emitLen)
+          }
+          if (contentEmittedStr) emittedOffset += contentEmittedStr.length
+        }
+        if (contentEmittedStr) outDelta.content = contentEmittedStr
+        else delete outDelta.content
+      }
+
+      if (Object.keys(outDelta).length > 0) {
         enqueueRaw({
           ...baseFields(obj),
           model: activeModel,
-          choices: [{ index: ch.index ?? 0, delta: cleanDelta }],
+          choices: [{ index: ch.index ?? 0, delta: outDelta }],
         })
       }
 
@@ -436,89 +606,40 @@ export function stabilizeNativeToolStream(response, options = {}) {
       try {
         handleObject(JSON.parse(data), enqueueRaw)
       } catch {
-        // 忽略非 JSON 的残缺 data 行，绝不把无法解析的内容原样塞给客户端
+        /* 忽略非 JSON 的残缺 data 行 */
       }
       if (doneSeen) return
     }
-  }
-
-  const emitErrorAndClose = (controller, message) => {
-    const frame = { error: { message, type: "upstream_error", code: "invalid_tool_arguments" } }
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
-    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-    controller.close()
-    closed = true
   }
 
   const finalize = async (controller) => {
     if (finished) return
     finished = true
 
-    const orderedEntries = [...entries].sort((a, b) => (a.sortIndex - b.sortIndex) || (a.seq - b.seq))
-    let rawCalls = orderedEntries
-      .filter((e) => e.name || e.parts.length > 0)
-      .map((e) => ({
-        id: e.id || makeToolCallId(),
-        type: e.type || "function",
-        function: { name: e.name, arguments: e.parts.join("") },
-      }))
-
-    let validation = validateNativeToolCalls(rawCalls, requiredMap)
-    let finishReasonToEmit = lastFinishReason || (rawCalls.length > 0 ? "tool_calls" : "stop")
-    let usageToEmit = usageObj
-
-    const needsRecovery = rawCalls.length > 0 && (!validation.ok || lastFinishReason === "length")
-    if (needsRecovery) {
-      let reason = lastFinishReason === "length" ? "finish_reason=length" : validation.reason
-      let recovered = false
-      for (let attempt = 1; attempt <= maxRecoveries; attempt += 1) {
-        if (typeof options.recover !== "function") break
-        let rec = null
-        try {
-          rec = await options.recover({ attempt, currentSlot: activeModel, reason })
-        } catch {
-          rec = null
-        }
-        if (!rec || !Array.isArray(rec.toolCalls)) {
-          reason = "non-stream recovery request failed"
-          continue
-        }
-        const rv = validateNativeToolCalls(rec.toolCalls, requiredMap)
-        if (rv.ok && rv.calls.length > 0 && rec.finishReason !== "length") {
-          validation = rv
-          rawCalls = rv.calls
-          if (typeof rec.slot === "string" && rec.slot) activeModel = rec.slot
-          finishReasonToEmit = rec.finishReason || "tool_calls"
-          if (rec.usage) usageToEmit = rec.usage
-          recovered = true
-          break
-        }
-        reason = rv.reason || `recovery finish_reason=${rec.finishReason || "empty"}`
-      }
-      if (!recovered) {
-        emitErrorAndClose(
-          controller,
-          "上游原生流式工具参数丢失/不完整，插件非流式补发仍未成功（未下发损坏参数，非密钥失效，请重试一次）。",
-        )
-        return
-      }
-    }
-
-    const emitObj = (obj) => {
+    const emitRaw = (obj) => {
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
     }
     const nowSec = Math.floor(Date.now() / 1000)
     const cid = chatId || "chatcmpl-native"
+    const chunkBase = { id: cid, object: "chat.completion.chunk", created: createdSec || nowSec }
 
-    if (rawCalls.length > 0) {
-      const calls = validation.ok ? validation.calls : rawCalls
-      for (let i = 0; i < calls.length; i += 1) {
-        const c = calls[i]
-        emitObj({
-          id: cid,
-          object: "chat.completion.chunk",
-          created: createdSec || nowSec,
-          model: activeModel,
+    const emitContent = (text, model) => {
+      if (!text) return
+      emitRaw({ ...chunkBase, model, choices: [{ index: 0, delta: { content: text } }] })
+    }
+    const emitFinishUsageDone = (finishReason, usage, model) => {
+      emitRaw({ ...chunkBase, model, choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+      if (usage) emitRaw({ ...chunkBase, model, choices: [], usage })
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+      controller.close()
+      closed = true
+    }
+    const emitToolsFinishUsageDone = (toolCalls, usage, model) => {
+      for (let i = 0; i < toolCalls.length; i += 1) {
+        const c = toolCalls[i]
+        emitRaw({
+          ...chunkBase,
+          model,
           choices: [
             {
               index: 0,
@@ -536,28 +657,87 @@ export function stabilizeNativeToolStream(response, options = {}) {
           ],
         })
       }
+      emitFinishUsageDone("tool_calls", usage, model)
     }
 
-    emitObj({
-      id: cid,
-      object: "chat.completion.chunk",
-      created: createdSec || nowSec,
-      model: activeModel,
-      choices: [{ index: 0, delta: {}, finish_reason: finishReasonToEmit }],
-    })
-    if (usageToEmit) {
-      emitObj({
-        id: cid,
-        object: "chat.completion.chunk",
-        created: createdSec || nowSec,
-        model: activeModel,
-        choices: [],
-        usage: usageToEmit,
-      })
+    const orderedEntries = [...entries].sort((a, b) => (a.sortIndex - b.sortIndex) || (a.seq - b.seq))
+    const rawCalls = orderedEntries
+      .filter((e) => e.name || e.parts.length > 0)
+      .map((e) => ({
+        id: e.id || makeToolCallId(),
+        type: e.type || "function",
+        function: { name: e.name, arguments: e.parts.join("") },
+      }))
+
+    const first = resolveNativeCompletion(
+      { content: allContent, toolCalls: rawCalls, finishReason: lastFinishReason || "stop" },
+      rctx,
+    )
+
+    if (first.kind === "passthrough_filter") {
+      if (!toolMarkupBlocked && emittedOffset < allContent.length) {
+        emitContent(allContent.slice(emittedOffset), activeModel)
+        emittedOffset = allContent.length
+      }
+      emitFinishUsageDone("content_filter", usageObj, activeModel)
+      return
     }
-    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-    controller.close()
-    closed = true
+
+    if (first.kind === "tools") {
+      if (!toolMarkupBlocked && emittedOffset < allContent.length) {
+        emitContent(allContent.slice(emittedOffset), activeModel)
+        emittedOffset = allContent.length
+      }
+      emitToolsFinishUsageDone(first.toolCalls, usageObj, activeModel)
+      return
+    }
+
+    if (first.kind === "text") {
+      const alreadySent = allContent.slice(0, emittedOffset)
+      const remainder = first.content.startsWith(alreadySent) ? first.content.slice(alreadySent.length) : first.content
+      emitContent(remainder, activeModel)
+      emitFinishUsageDone(first.finishReason || "stop", usageObj, activeModel)
+      return
+    }
+
+    // 需要非流式补问：拿到合法 toolCalls 或安全非空 text 才下发
+    const reason = first.reason
+    let recovered = null
+    let recUsage = usageObj
+    let recModel = activeModel
+    for (let attempt = 1; attempt <= maxRecoveries; attempt += 1) {
+      if (typeof options.recover !== "function") break
+      let rec = null
+      try {
+        rec = await options.recover({ attempt, currentSlot: activeModel, reason })
+      } catch {
+        rec = null
+      }
+      if (!rec || typeof rec !== "object") continue
+      const rr = resolveNativeCompletion(
+        { content: rec.content, toolCalls: rec.toolCalls, finishReason: rec.finishReason },
+        rctx,
+      )
+      if (rr.kind === "tools" || rr.kind === "text") {
+        recovered = rr
+        if (rec.usage) recUsage = rec.usage
+        if (typeof rec.slot === "string" && rec.slot) recModel = rec.slot
+        break
+      }
+    }
+
+    if (recovered?.kind === "tools") {
+      emitToolsFinishUsageDone(recovered.toolCalls, recUsage, recModel)
+      return
+    }
+    if (recovered?.kind === "text") {
+      emitContent(recovered.content, recModel)
+      emitFinishUsageDone(recovered.finishReason === "length" ? "length" : "stop", recUsage, recModel)
+      return
+    }
+
+    emitContent(NATIVE_EMPTY_FALLBACK_TEXT, activeModel)
+    emitFinishUsageDone("stop", usageObj, activeModel)
   }
 
   const stream = new ReadableStream({
@@ -600,12 +780,18 @@ export function stabilizeNativeToolStream(response, options = {}) {
             }
             break
           }
-          // 每轮 pull 向消费者交付至少一批新内容后即让出，尊重下游背压
           if (enqueued > 0) break
         }
       } catch (err) {
         if (!closed) {
-          emitErrorAndClose(controller, `上游原生流读取异常：${err?.message ?? err}`)
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: `上游原生流读取异常：${err?.message ?? err}`, type: "upstream_error", code: "stream_error" } })}\n\n`))
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+            controller.close()
+            closed = true
+          } catch {
+            /* 流已关闭 */
+          }
         }
       } finally {
         pulling = false

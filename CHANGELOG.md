@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.26 — 2027-01-02
+
+**修（DSH 报 `model "marvis/..." returned a completed response with no content`（`EMPTY_RESPONSE`）连续 5 次重试全败：根治模型 `<tool_call>` 标签碎片被上游当作 `content` 返回、再被 Magpie `textcalls.go` #823 规则吞成空响应的链路）**
+
+- **根因全链路取证（会话原始流块 + Magpie 账本/trace + Magpie 源码 + 上游受控探针逐环对齐）**：事发会话 `session-e6efbb89…` turn 14 step 18 在 **22:43:49–22:44:20** 连续 6 次（1 次首发 + 5 次 DSH `EMPTY_RESPONSE` 重试）返回 `HTTP 200`、`finish_reason:"stop"`、`outputTokens` 固定为 4~6、DSH `blocks: []`。逐层查明：①模型在缓存前缀完全命中（`cached_tokens: 185,664`）下退化吐出 `<tool_call>` 标签碎片（4~6 个 token）；②上游 `/v1/messages` 解析器未将其解析为 `tool_calls`，而是作为普通正文返回 `content: "<tool_call>"`、`finish_reason: "stop"`、`matched_stop: 248046`（受控探针让模型输出 `<tool_call>\n</tool_call>` 时，上游非流式与流式均稳定复现 `content:"<tool_call>"`+`stop`）；③0.3.25 只在 `tool_calls` 分片非空时校验补发，对这种「正文里的标签 + stop」直接放行；④Magpie 网关 `internal/gateway/textcalls.go`（`textCallMarks` 含 `<tool_call>`，源码注释 `#823`）把「只有标签没有合法工具调用」的正文按规则丢弃，最终只给 DSH 发 `delta:{}` + `finish_reason:"stop"` + `usage`，DSH `pi-ai` 因零内容块报 `completed response with no content` 并在同一缓存前缀上 5 次撞同样的固定 6-token 输出。在本机 Magpie 网关未升级的 0.3.25 上用带工具的 echo 提示词直接复现了流式 `contentLen=0, fin=stop` 与非流式 `content=null`。
+- **原生流式正文工具标记哨兵（`src/marvis/messages-lane.mjs` `stabilizeNativeToolStream`）**：正常文本 `content` 继续**零额外延迟实时下发**（只保留至多 23 字符的未闭合 `<` / `<tool_` 标记前缀尾巴，等下一分片拼接后再判，避免把跨 chunk 拆开的 `<tool`+`_call>` 漏给 Magpie）；一旦窗口中出现完整工具标记（`<tool_call>` / `<toolcall>` / `<invoke name=` / `<function_calls>` / `<minimax:tool_call>` / DSML 等，与 Magpie `textCallMarks` 对齐），标记前的正常文字照常发出，**标记起及其后的正文一律截留在插件内，绝不交给 Magpie 二次吞掉**。
+- **统一完成判定 `resolveNativeCompletion`（流式收尾与非流式出口共用同一纯函数）**：①原生 `tool_calls` 合法且 `required` 齐全、非 `length` → 直接下发（附带的前导正文保留、其中的调用标签剥离）；②原生 `tool_calls` 为空但正文里含 `<tool_call>` 文本 → 先调用 `extractBridgedToolCalls` 在插件本地还原为 `tool_calls` 并用 `validateNativeToolCalls` 校验（成功则零额外网络请求直接下发真实工具调用）；③正文为空/纯空白或纯标签碎片（无法还原）→ **自动非流式跨槽补问**（最多 2 次：第 1 次原槽 `qwen-memory-compression-int8`、第 2 次自动换 `observation-compress-model` 打破同前缀缓存退化；非流式补问每次重签 uskey、`max_tokens` 下限 8192）；补问拿回合法 `toolCalls` 或干净非空文本正文（残余标记统一用 `<\u200B` 零宽保护，防止 Magpie `textcalls` 误吞正文示例）后才下发；④极端情况下 2 次跨槽补问仍为空 → 下发明确的非空中文提示正文（`NATIVE_EMPTY_FALLBACK_TEXT`）+ `finish_reason:"stop"`，与文本桥接 `MALFORMED_TOOL_FALLBACK_TEXT` 惯例一致，**绝不再向 DSH 发「空正文 + 无工具调用 + stop」**。`content_filter` 原样透传不误重问。
+- **测试与实测**：新增 `tests/native-empty-and-tag-guard.test.mjs`（10 项：`<tool_call>`+`stop` 原样帧不外漏并补发合法工具调用、跨 chunk `<tool`+`_call>` 截留与换槽补文本、正文完整 `<tool_call>` 本地还原零补问、`<` 尾巴跨帧补齐零延迟、正文示例零宽保护、非流式 2 次跨槽补问切换 `observation` 验证、全败兜底非空正文）；全量 **348 项测试（344 过、4 skip、0 失败）**，`check.mjs` 42/42。本机 Magpie 网关修复前复现基线已记录（0.3.25 流式空 `contentLen=0`、非流式 `content=null`）。
+
 ## 0.3.25 — 2027-01-02
 
 **修（`apply_patch` 等工具报 `Expected ',' or '}' after property value in JSON` / 参数只有 `justification`+`sandbox_permissions` 缺 `input`：根治上游 `/v1/messages` 原生流式工具参数丢块）**
