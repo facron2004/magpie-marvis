@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.20 — 2027-01-02
+
+**修（4100406 限流内外层重试叠乘：62 秒 / 9 次上游空打收敛为约 16 秒 / 3~4 次；ECONNRESET 重试同样去叠乘）**
+
+- `src/hooks/loader.mjs` 4100406 默认**不再在插件内睡眠重试**：0.3.19 本机 Magpie 实测单次 4100406 限流请求插件内睡 `[1500, 4000]ms`（每轮约 5.8s）再叠 Magpie 对 `failRate` 429 的 3 次 tries（按 `Retry-After: 20` 间隔 20s），整轮耗时 62s、打上游 9 次仍失败。现默认立即回 `429 rate_limit_exceeded` + `Retry-After: 5`（≤ Magpie `passing()` 的 `longestPause` 8s，走短间隔重试分支而非长冷却重排），由 Magpie 单点负责间隔重试或换号/分组切换（插件内层只能打同一账号，Magpie 能切换）；最坏耗时约降到 16s、上游请求降到 3~4 次。`Retry-After` 由 20 改 5；文案同步改为「Magpie 会自动间隔重试或切换可用线路」（仍避开 `quota`/`额度`/`上限` 等 `failQuota`/`failCredit` 触发词）。`options.rateLimitRetryDelaysMs` 显式传入时仍支持插件内先退避重试
+- `src/hooks/loader.mjs` `ECONNRESET` 等建连网络错误的插件内重试默认由 2 次（`[400, 1200]ms`）收敛为 **1 次快重试（`[400]ms`）**：单次断连 400ms 后重签 uskey 通常即恢复，持续故障交给 Magpie 外层重试，避免断网时 3×3 叠乘
+- 测试：`tests/tool-bridge-stability.test.mjs` 更新 4100406 默认 1 次出网即回 429（`Retry-After: 5`）与显式 `rateLimitRetryDelaysMs` 重试成功用例、ECONNRESET 默认恰好 2 次出网断言
+
 ## 0.3.19 — 2027-01-02
 
 **修（工具参数 `arguments` 套娃、DSML 多调用坍缩/参数串台、`[Tool Call: …]` 文本直传、坏工具块泄漏、4100406 限流误报与 ECONNRESET 稳定性）**

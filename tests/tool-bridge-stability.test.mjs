@@ -364,8 +364,8 @@ function noStreamBody(text = "pong") {
   })
 }
 
-test("4100406 前两次限流、第三次换 uskey 重试成功：返回 200，不再误报 content_filtered", async () => {
-  const s = stubFetch((_u, _init, n) => (n < 3 ? jsonResp(403, { code: 4100406, msg: "非法请求" }) : noStreamBody("恢复成功")))
+test("4100406 默认立即回 429 + Retry-After:5（插件内只出网 1 次，不与 Magpie rateRetries 叠乘成 62s/9 次）", async () => {
+  const s = stubFetch(() => jsonResp(403, { code: 4100406, msg: "非法请求" }))
   try {
     const loader = await loaderHook({}, fastLoaderOptions)(async () => AUTH)
     const res = await loader.fetch(CHAT_URL, {
@@ -373,8 +373,26 @@ test("4100406 前两次限流、第三次换 uskey 重试成功：返回 200，�
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "deepseek-v4-flash-official", stream: false, messages: [{ role: "user", content: "hi" }] }),
     })
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get("retry-after"), "5")
+    assert.equal(s.calls.length, 1, "默认插件内不睡眠重试，交给 Magpie 按 Retry-After 间隔重试/换号")
+    assert.equal((await res.json()).error.code, "rate_limit_exceeded")
+  } finally {
+    s.restore()
+  }
+})
+
+test("显式配置 rateLimitRetryDelaysMs 时插件内退避重试一次即恢复 200", async () => {
+  const s = stubFetch((_u, _init, n) => (n < 2 ? jsonResp(403, { code: 4100406, msg: "非法请求" }) : noStreamBody("恢复成功")))
+  try {
+    const loader = await loaderHook({}, { ...fastLoaderOptions, rateLimitRetryDelaysMs: [10] })(async () => AUTH)
+    const res = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek-v4-flash-official", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
     assert.equal(res.status, 200)
-    assert.equal(s.calls.length, 3, "原始 1 次 + 重试 2 次")
+    assert.equal(s.calls.length, 2)
     assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, "Hello")
   } finally {
     s.restore()
@@ -443,7 +461,7 @@ test("ECONNRESET 连接被重置：出网层自动换新 uskey 重试一次即�
   }
 })
 
-test("ECONNRESET 持续发生时有限次重试后回 503（不无限重试、不卡死）", async () => {
+test("ECONNRESET 持续发生时只做 1 次快重试（共 2 次出网）后回 503，不与外层叠乘", async () => {
   const s = stubFetch(() => {
     throw new Error("ECONNRESET: The socket connection was closed unexpectedly")
   })
@@ -455,7 +473,7 @@ test("ECONNRESET 持续发生时有限次重试后回 503（不无限重试、�
       body: JSON.stringify({ model: "deepseek-v4-flash-official", stream: false, messages: [{ role: "user", content: "hi" }] }),
     })
     assert.equal(res.status, 503)
-    assert.ok(s.calls.length >= 2 && s.calls.length <= 4, `有限次重试，实际出网 ${s.calls.length} 次`)
+    assert.equal(s.calls.length, 2, `默认 1 次原始 + 1 次快重试 = 2 次出网，实际 ${s.calls.length} 次`)
     assert.equal((await res.json()).error.code, "upstream_unreachable")
   } finally {
     s.restore()

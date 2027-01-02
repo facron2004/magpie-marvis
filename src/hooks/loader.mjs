@@ -47,14 +47,22 @@ const CONTEXT_LIMIT = /3000100|max input token/i
 /** 403 内容过滤的响应指纹（「非法请求」/ permission_error） */
 const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
 
-/** 请求形状已按 Hello + 无 tools 桥接后仍返回 4100406：实测是账号级限流/临时风控（连 hi 也回它），不是内容审查 */
-const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([1500, 4000])
-/** 建连阶段 socket 被重置（ECONNRESET 等、尚未收到任何响应字节）的安全重试间隔 */
-const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400, 1200])
+/**
+ * 请求形状已按 Hello + 无 tools 桥接后仍返回 4100406：实测是账号级限流/临时风控（连 hi 也回它），不是内容审查。
+ * 默认不在插件内叠睡眠重试：上游 0.15s 秒拒，插件睡 5.5s 再叠 Magpie 对 failRate 429 的 rateRetries=3 实测会放大成
+ * 62 秒 / 9 次上游请求。交给 Magpie 按 Retry-After 统一间隔重试（Retry-After=5 ≤ Magpie longestPause 8s，走短间隔分支），
+ * Magpie 还能在重试间换号或走分组切换（插件内层只会打同一账号）。确需插件内重试可用 options.rateLimitRetryDelaysMs 显式开启。
+ */
+const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
+/**
+ * 建连阶段 socket 被重置（ECONNRESET 等、尚未收到任何响应字节）只做 1 次快重试：
+ * 单次断连 400ms 后换 uskey 重发通常即恢复；持续故障交给 Magpie 外层重试，避免内外层叠乘出 9 次空打。
+ */
+const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400])
 
 const RATE_LIMIT_4100406_HINT =
   "腾讯 Marvis 上游临时限流（rate limit / 频率限制，上游返回 4100406）：请求频率暂时过高，" +
-  "插件已自动换新 uskey 退避重试仍被限流，请按 Retry-After 稍后重试；账号登录态正常，不是密钥问题。"
+  "请按 Retry-After 稍后重试（Magpie 会自动间隔重试或切换可用线路）；账号登录态正常，不是密钥问题。"
 
 function isUpstream4100406(text) {
   const s = String(text ?? "")
@@ -787,8 +795,8 @@ export function loaderHook(input, options = {}) {
           return riskBlockedResponse(text, creds)
         }
         // 4100406「非法请求」在 Hello + 无 tools 桥接形状下实测为上游临时限流/风控（分钟级窗口）。
-        // 先插件内退避重试吸收短时抖动（每次重签 uskey）；仍受限则回 429 + Retry-After，
-        // 让 Magpie 按 failRate / busy 等待与切换，而不是误报 403 content_filtered 直接打死本轮。
+        // 默认直接回 429 + Retry-After: 5 交给 Magpie 按 failRate / busy 做间隔 5s 重试或换号（插件内不叠睡眠），
+        // 不误报 403 content_filtered；只有显式传了 rateLimitRetryDelaysMs 才在插件内先退避重试。
         if (!upstream.enabled && response.status === 403 && isUpstream4100406(text)) {
           for (const rawDelay of rateLimitRetryDelays) {
             const delay = Number(rawDelay) || 0
@@ -824,7 +832,7 @@ export function loaderHook(input, options = {}) {
               429,
               "rate_limit_exceeded",
               RATE_LIMIT_4100406_HINT,
-              { "Retry-After": "20" },
+              { "Retry-After": "5" },
               "rate_limit_error",
             )
           }
