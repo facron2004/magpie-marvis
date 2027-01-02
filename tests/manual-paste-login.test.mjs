@@ -25,9 +25,26 @@ import { pastedInputOf } from "../src/marvis/login.mjs"
 //   否则同进程里后面的用例会读到它（bun test 同进程跑所有文件）。
 const prevWxAppId = process.env.MARVIS_WX_APP_ID
 process.env.MARVIS_WX_APP_ID ??= "wx-ci-test-appid"
+
+// 2027-01-02 起登录成功前会校验设备身份：虚拟设备要联网注册 qimei36 并探测可用性。
+// 这里模拟「本机有官方 Marvis 客户端设备」（固定 guid + qimei36），走客户端真机分支：
+// 不联网、不探测，用例只锁手动粘贴登录链路本身（CI 上同样成立）。
+// 虚拟设备的分支行为在 tests/login-device.test.mjs 里单独覆盖。
+const prevClientGuid = process.env.MARVIS_CLIENT_GUID
+const prevClientQimei = process.env.MARVIS_QIMEI36
+const prevClientDeviceOff = process.env.MARVIS_CLIENT_DEVICE
+process.env.MARVIS_CLIENT_GUID = "0123456789abcdef0123456789abcdef"
+process.env.MARVIS_QIMEI36 = "abcdef0123456789abcdef0123456789abcd"
+delete process.env.MARVIS_CLIENT_DEVICE
 after(() => {
   if (prevWxAppId === undefined) delete process.env.MARVIS_WX_APP_ID
   else process.env.MARVIS_WX_APP_ID = prevWxAppId
+  if (prevClientGuid === undefined) delete process.env.MARVIS_CLIENT_GUID
+  else process.env.MARVIS_CLIENT_GUID = prevClientGuid
+  if (prevClientQimei === undefined) delete process.env.MARVIS_QIMEI36
+  else process.env.MARVIS_QIMEI36 = prevClientQimei
+  if (prevClientDeviceOff === undefined) delete process.env.MARVIS_CLIENT_DEVICE
+  else process.env.MARVIS_CLIENT_DEVICE = prevClientDeviceOff
 })
 
 const CODE = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"

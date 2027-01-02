@@ -28,6 +28,22 @@ import { generateQimei } from "./qimei-client.mjs"
 const HERE = dirname(fileURLToPath(import.meta.url))
 const QIMEI36_RE = /^[0-9a-f]{36}$/i
 
+/**
+ * 实际的上游申请实现。默认是 `generateQimei`（向 snowflake.qq.com 发加密请求）；
+ * 单元测试通过 `__setQimeiGeneratorForTests()` 注入假的实现，避免真联网。
+ */
+let generateQimeiImpl = generateQimei
+
+/**
+ * 仅供单元测试：替换 / 还原在线申请实现（传 null 还原真实实现）。
+ * 会清空内存缓存与失败退避状态。
+ * @param {typeof generateQimei | null} fn
+ */
+export function __setQimeiGeneratorForTests(fn) {
+  generateQimeiImpl = typeof fn === "function" ? fn : generateQimei
+  resetQimeiOnlineCache()
+}
+
 function cacheFile() {
   return process.env.MARVIS_QIMEI36_FILE || join(tmpdir(), "magpie-marvis-qimei36.json")
 }
@@ -154,7 +170,7 @@ async function requestQimei36(openid, guid) {
     // ⚠ MAC 与 guid 一一对应：换设备就换 MAC（不复用别的设备的 qimei36）
     const mac = g ? macForGuid(g) : macForOpenid(String(openid || ""))
     // ⚠ 注册时上报的 guid 必须与请求头 Ual-Access-Guid **逐字一致**
-    const r = await generateQimei(mac, qimeiConfig(), g ? { guid: g } : {})
+    const r = await generateQimeiImpl(mac, qimeiConfig(), g ? { guid: g } : {})
     const q = String(r?.qimei36 || "").trim()
     if (!QIMEI36_RE.test(q)) {
       failedAt.set(id, Date.now())
@@ -170,7 +186,10 @@ async function requestQimei36(openid, guid) {
   }
 }
 
-/** 清空内存里的缓存（测试用；磁盘文件由 MARVIS_QIMEI36_FILE 隔离）。 */
+/**
+ * 清空内存里的缓存与失败退避 / inflight 记录（测试用；磁盘文件由 MARVIS_QIMEI36_FILE 隔离）。
+ * 注意：磁盘缓存文件不会被删，下一次 `qimei36OnlineSync` 仍会读它。
+ */
 export function resetQimeiOnlineCache() {
   cache = null
   failedAt.clear()

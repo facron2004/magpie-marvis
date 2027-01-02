@@ -19,9 +19,12 @@
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { BASE, QQ_APP_ID, WX_APP_ID, BUSINESS_ID, LOGIN_TYPE } from "../context.mjs"
-import { ualSignature } from "./protocol.mjs"
+import { BASE, QQ_APP_ID, WX_APP_ID, BUSINESS_ID, LOGIN_TYPE, DEFAULT_MODEL } from "../context.mjs"
+import { ualSignature, llmHeaders, CHAT_URL } from "./protocol.mjs"
 import { expiresAtOf, ttlFor } from "./expiry.mjs"
+import { clientDeviceGuid } from "./virtual-device.mjs"
+import { qimei36, warmClientQimei } from "./fingerprint.mjs"
+import { ensureQimei36Online } from "./qimei-online.mjs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 
@@ -496,6 +499,196 @@ function safeDecode(s) {
   } catch {
     return String(s)
   }
+}
+
+// ── 登录后的设备就绪校验（避免落盘一个之后只会 4100404 的死账号）─────────────
+//
+// 2027-01-02 实测结论：
+//   · 官方客户端真机设备（guid == 本机 svid + 客户端 qimei36）→ 200；
+//   · 插件虚拟设备（随机 guid，哪怕按该 guid 在线注册了 qimei36）→ 403 / 4100404。
+// 所以登录分两条：
+//   · 客户端真机设备：只要 guid 与 qimei36 成对拿到即可（resolveLoginDevice 已选它）；
+//   · 虚拟设备：必须先 `ensureQimei36Online` 注册配对（持久化），再发一次**真实的最小
+//     chat 请求**做可用性校验；只有确认返回 2xx 才允许把账号交给宿主保存。
+//     任何失败（配对失败 / 4100404 / 401 / 网络错误 / 其它非 2xx）都抛出清晰中文错误，
+//     callback 抛错 → 宿主不会落盘这个账号。
+
+/** 登录设备校验失败时挂在 Error 上的错误码（测试 / loader 可据此分流） */
+export const DEVICE_ERROR_CODES = Object.freeze({
+  INCOMPLETE: "device_account_incomplete",
+  CLIENT_QIMEI_MISSING: "device_client_qimei_missing",
+  PAIR_FAILED: "device_pair_failed",
+  VIRTUAL_REJECTED: "device_virtual_rejected",
+  AUTH_EXPIRED: "device_auth_expired",
+  PROBE_FAILED: "device_probe_failed",
+  PROBE_REJECTED: "device_probe_rejected",
+})
+
+function deviceError(code, message) {
+  const err = new Error(message)
+  err.code = code
+  return err
+}
+
+/** 「装客户端 / 改导入」的兜底建议 —— 虚拟设备被拒时唯一真正能用的路 */
+const CLIENT_DEVICE_HINT =
+  "请安装并登录官方 Marvis 客户端后重新登录（本机会自动改用客户端真机设备，和「从本机 Marvis 导入」同一套设备身份），" +
+  "或直接改用「从本机 Marvis 导入」。"
+
+/**
+ * 对刚换到的账号做一次**真实的**设备可用性校验：用和正常聊天完全相同的
+ * `llmHeaders()`（含本地签 uskey + qimei36 + guid）发一个最小 chat 请求。
+ *
+ * 不读流、只取状态与错误文本；不抛异常，统一返回结果对象。
+ *
+ * @param {{ openid?: string, accessToken?: string, guid?: string, loginType?: string }} acct
+ * @param {{ fetch?: typeof fetch, timeoutMs?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ ok: boolean, kind: "accepted"|"risk_blocked"|"auth_expired"|"unexpected"|"network"|"header", status: number, text: string }>}
+ */
+export async function probeDeviceUsable(acct, opts = {}) {
+  const fetchImpl = opts.fetch ?? globalThis.fetch
+  const creds = {
+    openid: String(acct?.openid ?? ""),
+    accessToken: String(acct?.accessToken ?? ""),
+    guid: String(acct?.guid ?? "").trim().toLowerCase(),
+    loginType: String(acct?.loginType ?? "1"),
+  }
+  let headers
+  try {
+    headers = await llmHeaders(creds, {
+      model: DEFAULT_MODEL,
+      scene: "agent_chat",
+      agentTag: "main",
+    })
+  } catch (err) {
+    return { ok: false, kind: "header", status: 0, text: String(err?.message ?? err).slice(0, 300) }
+  }
+  // 与 loader 桥接后的真实请求同形：system 固定字面量 Hello、不带 tools、非流式
+  const body = JSON.stringify({
+    model: DEFAULT_MODEL,
+    messages: [
+      { role: "system", content: "Hello" },
+      { role: "user", content: "ping" },
+    ],
+    max_tokens: 1,
+    stream: false,
+  })
+  let res
+  try {
+    res = await fetchImpl(CHAT_URL, {
+      method: "POST",
+      headers,
+      body,
+      signal: opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+    })
+  } catch (err) {
+    return { ok: false, kind: "network", status: 0, text: String(err?.message ?? err).slice(0, 300) }
+  }
+  let text = ""
+  try {
+    text = await res.text()
+  } catch {
+    /* 读不出 body 就按状态码分类 */
+  }
+  const snippet = text.slice(0, 300)
+  if (res.ok) return { ok: true, kind: "accepted", status: res.status, text: snippet }
+  if (/4100404|风控拦截/.test(text)) {
+    return { ok: false, kind: "risk_blocked", status: res.status, text: snippet }
+  }
+  if (res.status === 401 || /4100403|登录态过期|未登录/.test(text)) {
+    return { ok: false, kind: "auth_expired", status: res.status, text: snippet }
+  }
+  return { ok: false, kind: "unexpected", status: res.status, text: snippet }
+}
+
+/**
+ * 登录成功后、把账号交给宿主保存之前的设备就绪校验。
+ *
+ * · 客户端真机设备（guid == 本机官方客户端 svid）：确认 guid 与 qimei36 成对可用即可，
+ *   不额外消耗一次 chat（真机配对是上游唯一接受的形态）。
+ * · 其它（插件虚拟设备）：`await ensureQimei36Online(openid, guid)` 注册并落盘配对
+ *   → `probeDeviceUsable()` 真实请求校验 2xx。任何一步失败都抛错（callback 抛错 →
+ *   宿主不保存账号）。
+ *
+ * @param {{ openid?: string, accessToken?: string, guid?: string, loginType?: string }} acct
+ * @param {{ fetch?: typeof fetch, timeoutMs?: number, signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ deviceKind: "client"|"virtual", isClientDevice: boolean, hasQimei: boolean, probe: Awaited<ReturnType<typeof probeDeviceUsable>> | null }>}
+ */
+export async function ensureLoginDeviceUsable(acct, opts = {}) {
+  const openid = String(acct?.openid ?? "")
+  const accessToken = String(acct?.accessToken ?? "")
+  const guid = String(acct?.guid ?? "").trim().toLowerCase()
+  const loginType = String(acct?.loginType ?? "1")
+
+  if (!openid || !accessToken || !guid) {
+    throw deviceError(
+      DEVICE_ERROR_CODES.INCOMPLETE,
+      "登录失败：账号缺少 openid / accessToken / 设备 guid，无法校验设备，本次登录未保存。请重新走一遍登录。",
+    )
+  }
+
+  const clientGuid = clientDeviceGuid()
+  const isClientDevice = Boolean(clientGuid && guid === clientGuid)
+
+  if (isClientDevice) {
+    let q = qimei36({ openid, guid })
+    // 客户端数据目录 / 文件都取不到时，Bun 下再试一次官方 C 桥（本地 DLL，不联网）
+    if (!q) q = await warmClientQimei()
+    if (!q) {
+      throw deviceError(
+        DEVICE_ERROR_CODES.CLIENT_QIMEI_MISSING,
+        "登录失败：本机检测到官方 Marvis 客户端设备，但读不到它的设备指纹（qimei36）；" +
+          "这样保存下来的账号每次请求都会被判 4100404（风控拦截），所以本次登录未保存。" +
+          "请先打开并登录 Marvis 客户端（或设置 MARVIS_QIMEI36 / 放置 native/qimei36.txt）后重试；" +
+          "也可以改用「从本机 Marvis 导入」。",
+      )
+    }
+    return { deviceKind: "client", isClientDevice: true, hasQimei: true, probe: null }
+  }
+
+  // 插件虚拟设备：先按 guid 在线注册 qimei36 配对（结果落盘，之后请求热路径只读缓存）
+  const paired = await ensureQimei36Online(openid, guid)
+  if (!paired) {
+    throw deviceError(
+      DEVICE_ERROR_CODES.PAIR_FAILED,
+      "登录失败：没能为这台插件虚拟设备注册 qimei36 配对（向 snowflake.qq.com 申请失败，或被 MARVIS_QIMEI36_ONLINE=0 关闭）。" +
+        "没有配对的虚拟设备只能发随机 uskey，之后每次请求都会 4100404（风控拦截），所以本次登录未保存。" +
+        "请检查网络后重试；更稳妥的是安装并登录官方 Marvis 客户端后重新登录，或改用「从本机 Marvis 导入」。",
+    )
+  }
+
+  // 即便注册了配对，上游实测仍会拒绝虚拟设备 → 发一次最小真实请求确认可用性
+  const probe = await probeDeviceUsable({ openid, accessToken, guid, loginType }, opts)
+  if (probe.ok) {
+    return { deviceKind: "virtual", isClientDevice: false, hasQimei: true, probe }
+  }
+  if (probe.kind === "risk_blocked") {
+    throw deviceError(
+      DEVICE_ERROR_CODES.VIRTUAL_REJECTED,
+      `登录失败：上游拒绝了这台插件虚拟设备（风控拦截 4100404，HTTP ${probe.status}）—— ` +
+        "实测虚拟设备即使注册了 qimei36 配对也会被拒，保存下来只会让之后每次请求都失败，所以本次登录未保存。" +
+        CLIENT_DEVICE_HINT,
+    )
+  }
+  if (probe.kind === "auth_expired") {
+    throw deviceError(
+      DEVICE_ERROR_CODES.AUTH_EXPIRED,
+      `登录失败：刚换到的登录态被上游判定失效（HTTP ${probe.status} / 4100403）。本次登录未保存，请重新走一遍登录。`,
+    )
+  }
+  if (probe.kind === "network" || probe.kind === "header") {
+    throw deviceError(
+      DEVICE_ERROR_CODES.PROBE_FAILED,
+      `登录失败：设备可用性校验没能完成（${probe.text || "网络错误"}）。` +
+        "无法确认这台虚拟设备可用，为避免保存一个之后只会 4100404 的账号，本次登录未保存。" +
+        "请检查网络后重试；或安装官方 Marvis 客户端后重新登录 / 改用「从本机 Marvis 导入」。",
+    )
+  }
+  throw deviceError(
+    DEVICE_ERROR_CODES.PROBE_REJECTED,
+    `登录失败：设备可用性校验未通过（HTTP ${probe.status}${probe.text ? `：${probe.text.slice(0, 120)}` : ""}）。` +
+      "本次登录未保存。" + CLIENT_DEVICE_HINT,
+  )
 }
 
 /**

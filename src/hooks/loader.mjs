@@ -12,8 +12,9 @@
 //
 // 鉴权头每请求现签 uskey；成功响应不在 fetch 里读流（读了就是「只有第一段就结束」）。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, canonicalModelId, isUnavailableModel } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, canonicalModelId, isUnavailableModel, upstreamSettings } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
+import { describeDevice } from "../marvis/fingerprint.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withOfficialBridge, unwrapBridgedResponse } from "../marvis/tool-bridge.mjs"
 import {
@@ -78,14 +79,45 @@ function errorResponse(status, code, message, headers = {}) {
   })
 }
 
-function riskBlockedResponse(text) {
+function riskBlockedResponse(text, creds) {
+  const device = describeDevice({ guid: creds?.guid ?? "", openid: creds?.openid ?? "" })
+  const raw = `原始返回：${text.slice(0, 300)}`
+  if (!device.isClientDevice) {
+    // 插件虚拟设备：当前上游实测只接受官方客户端真机设备（guid + 客户端 qimei36 成对）。
+    // 这不是临时风控，继续重试/换网络都没用 —— 标成登录态失效（401 + expired）让宿主搁置该账号，
+    // 不再把它当 503 可重试故障连打多次。
+    const kind = device.hasRegisteredPairing ? "插件虚拟设备（已注册 qimei36 配对）" : "插件虚拟设备（未注册 qimei36 配对）"
+    return errorResponse(
+      401,
+      "risk_blocked",
+      `上游拒绝了该账号的设备身份（403 / 4100404 风控拦截）。该账号绑定的是${kind}，` +
+        "当前上游只接受本机官方 Marvis 客户端真机设备，继续重试或换网络都没用。" +
+        "请删除该账号后重新登录（本机装有并登录过 Marvis 客户端时会自动改用客户端真机设备），" +
+        "或改用「从本机 Marvis 导入」重新添加。" +
+        raw,
+      { "X-Magpie-Sign-In": "expired" },
+    )
+  }
+  if (!device.hasQimei) {
+    return errorResponse(
+      401,
+      "risk_blocked",
+      "上游拒绝了该账号的设备身份（403 / 4100404 风控拦截）：账号绑定的是本机官方客户端设备，" +
+        "但读不到这台设备的 qimei36，无法现签 uskey。" +
+        "请打开并登录 Marvis 客户端（或设置 MARVIS_QIMEI36 / 放置 native/qimei36.txt）后重试，" +
+        "或改用「从本机 Marvis 导入」重新添加。" +
+        raw,
+      { "X-Magpie-Sign-In": "expired" },
+    )
+  }
+  // 客户端真机 + qimei 齐全：按临时风控处理。回 400 而不是 503 —— 宿主会把 503 当可重试故障
+  // 退避连打（实测 7 次、前后 37s），400 非可重试，直接让调用方看到说明并稍后重试。
   return errorResponse(
-    503,
+    400,
     "risk_blocked",
-    "上游风控拦截：uskey 没有按本次请求上下文用 Beacon SDK 现签（不是登录失效，也不是密钥错）。"
-      + "请把官方客户端的 beacon_wrapper.dll / beacon_sdk.dll / qimei.dll 放到插件 native/，并编译 beacon_shim.dll。"
-      + "没有这套 DLL 时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
-      + `原始返回：${text.slice(0, 300)}`,
+    "腾讯 Marvis 临时风控拦截（403 / 4100404）：当前账号使用官方客户端真机设备，设备身份齐全，但这次请求被上游风控拒绝。" +
+      "这不是登录失效；请稍后重试，若持续出现请在 Marvis 客户端确认登录状态后改用「从本机 Marvis 导入」。" +
+      raw,
   )
 }
 
@@ -345,6 +377,60 @@ function withSystemFoldedIntoUser(json) {
   return changedTop ? out : json
 }
 
+/**
+ * 自定义上游只替换 base，保留补全端点的后缀与查询串。
+ * 例如 base=http://127.0.0.1:18080/v1、target=.../v1/chat/completions
+ * → http://127.0.0.1:18080/v1/chat/completions。
+ */
+function upstreamRequestUrl(baseURL, target) {
+  try {
+    const parsed = new URL(target)
+    const match = parsed.pathname.match(/\/(chat\/completions|messages|responses)\b(?!\/)/)
+    if (!match) return target
+    return `${baseURL.replace(/\/+$/, "")}/${match[1]}${parsed.search}`
+  } catch {
+    return target
+  }
+}
+
+/** 只在显式配置 MARVIS_UPSTREAM_MODEL 时改写请求体里的 model。 */
+function overrideRequestModel(payload, model) {
+  if (!model) return payload
+  const text =
+    typeof payload === "string" ? payload : Buffer.isBuffer(payload) ? payload.toString("utf8") : ""
+  if (!text) return payload
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return payload
+    parsed.model = model
+    return JSON.stringify(parsed)
+  } catch {
+    return payload
+  }
+}
+
+/** 只在显式配置 MARVIS_UPSTREAM_ACCOUNT_FIELD 时把 openid 写进 JSON 请求体。 */
+function injectRequestField(payload, field, value) {
+  if (!field) return payload
+  const text =
+    typeof payload === "string" ? payload : Buffer.isBuffer(payload) ? payload.toString("utf8") : ""
+  if (!text) return payload
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return payload
+    parsed[field] = value
+    return JSON.stringify(parsed)
+  } catch {
+    return payload
+  }
+}
+
+/** 自定义上游不是 Marvis 官方网关，绝不转发 Marvis 专用鉴权 / 设备头。 */
+function isMarvisOnlyHeader(name) {
+  const key = String(name).toLowerCase()
+  return key.startsWith("ual-access-") || key.startsWith("marvis-") || key === "x-device-guid"
+}
+
 export function loaderHook(input, options = {}) {
   return async (getAuth) => {
     const auth = await getAuth()
@@ -352,9 +438,10 @@ export function loaderHook(input, options = {}) {
     if (!creds.accessToken || !creds.openid) {
       return {}
     }
+    const upstream = upstreamSettings()
 
     return {
-      baseURL: BASE_V1,
+      baseURL: upstream.baseURL,
       apiKey: "placeholder",
       fetch: async (target, init) => {
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
@@ -383,25 +470,41 @@ export function loaderHook(input, options = {}) {
          */
         const callUpstream = async (payload) => {
           let headers
+          let requestBody = payload
+          const modelOverride = upstream.enabled ? upstream.model : ""
+          if (modelOverride) {
+            const overridden = overrideRequestModel(payload, modelOverride)
+            if (overridden !== payload) requestBody = overridden
+          }
+          if (upstream.enabled && upstream.accountField) {
+            const injected = injectRequestField(requestBody, upstream.accountField, creds.openid)
+            if (injected !== requestBody) requestBody = injected
+          }
           try {
-            // uskey 必须按本次请求的 model / conv / resp 现签，不能复用上一张票。
-            let payloadModel = DEFAULT_MODEL
-            try {
-              const payloadText =
-                typeof payload === "string"
-                  ? payload
-                  : Buffer.isBuffer(payload)
-                    ? payload.toString("utf8")
-                    : ""
-              if (payloadText) payloadModel = canonicalModelId(JSON.parse(payloadText)?.model) || DEFAULT_MODEL
-            } catch {
-              /* 非 JSON 用默认槽位 */
+            if (upstream.enabled) {
+              headers = { "Content-Type": "application/json" }
+              if (upstream.apiKey) headers.Authorization = `Bearer ${upstream.apiKey}`
+              if (upstream.accountHeader) headers[upstream.accountHeader] = creds.openid
+            } else {
+              // uskey 必须按本次请求的 model / conv / resp 现签，不能复用上一张票。
+              let payloadModel = DEFAULT_MODEL
+              try {
+                const payloadText =
+                  typeof payload === "string"
+                    ? payload
+                    : Buffer.isBuffer(payload)
+                      ? payload.toString("utf8")
+                      : ""
+                if (payloadText) payloadModel = canonicalModelId(JSON.parse(payloadText)?.model) || DEFAULT_MODEL
+              } catch {
+                /* 非 JSON 用默认槽位 */
+              }
+              headers = await llmHeaders(creds, {
+                model: payloadModel,
+                scene: "agent_chat",
+                agentTag: "main",
+              })
             }
-            headers = await llmHeaders(creds, {
-              model: payloadModel,
-              scene: "agent_chat",
-              agentTag: "main",
-            })
           } catch (err) {
             throw new HeaderUnavailable(err?.message ?? String(err))
           }
@@ -413,6 +516,7 @@ export function loaderHook(input, options = {}) {
           const oursLower = new Set(Object.keys(headers).map((k) => k.toLowerCase()))
           const shouldKeepCallerHeader = (key) => {
             const lower = String(key).toLowerCase()
+            if (upstream.enabled) return !oursLower.has(lower) && !isMarvisOnlyHeader(lower)
             return !oursLower.has(lower) && !THIRD_PARTY_CLIENT_HEADER.test(lower)
           }
           const merged = {}
@@ -432,14 +536,15 @@ export function loaderHook(input, options = {}) {
             }
           }
           Object.assign(merged, headers)
-          if (payload !== init?.body) {
+          if (requestBody !== init?.body) {
             // body 变了，长度 / 压缩头必须去掉，让 fetch 重新算
             delete merged["content-length"]
             delete merged["Content-Length"]
             delete merged["content-encoding"]
             delete merged["Content-Encoding"]
           }
-          return fetch(url, { ...init, body: payload, headers: merged })
+          const requestUrl = upstream.enabled ? upstreamRequestUrl(upstream.baseURL, url) : url
+          return fetch(requestUrl, { ...init, body: requestBody, headers: merged })
         }
 
         /** 上游非流式回 text/plain（JSON）、流式回 text/event-stream —— 按请求 stream 标志归一 content-type */
@@ -461,6 +566,8 @@ export function loaderHook(input, options = {}) {
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
+        /** 请求里的输出上限（用于判断 length 是否过早截断、是否值得重问） */
+        let askedMaxTokens = 0
         /** @type {string | null} 命中「明确不可用」名单的模型 ID */
         let unavailableModel = null
         /** 调用方请求体进入插件时的原始 model 字符串（槽位归一前，便于与 canonical 槽位对照） */
@@ -475,6 +582,8 @@ export function loaderHook(input, options = {}) {
           if (json && typeof json === "object") {
             requestedModel = typeof json.model === "string" ? json.model : String(json.model ?? "")
             wantsStream = json.stream === true
+            askedMaxTokens =
+              Number(json.max_tokens ?? json.max_completion_tokens ?? json.max_output_tokens ?? 0) || 0
             let changed = false
             const canonical = canonicalModelId(json.model)
             if (canonical !== json.model) {
@@ -511,16 +620,20 @@ export function loaderHook(input, options = {}) {
               // 2027-01-02 上游：/v1/chat/completions 拒绝任何非空 tools，system 只放行字面量 Hello。
               // 统一走文本桥接：system 固定 Hello，原 system + 工具目录折进首条 user，
               // 历史 tool_calls / tool 结果摊平成文本；响应侧再还原 <tool_call>。
-              const bridgeRes = withOfficialBridge(json, {
-                endpointPath,
-                officialPrefix: HELLO_SYSTEM,
-              })
-              if (bridgeRes.changed) {
-                json = bridgeRes.json
-                changed = true
-                if (bridgeRes.bridgedTools) {
-                  bridgedUpfront = true
-                  upfrontBridgeToolNames = bridgeRes.allowedToolNames
+              // 自定义上游按 OpenAI 兼容惯例原样转发（保留原生 system / tools），
+              // 只有官方直连网关才套 Hello 文本桥接。
+              if (!upstream.enabled) {
+                const bridgeRes = withOfficialBridge(json, {
+                  endpointPath,
+                  officialPrefix: HELLO_SYSTEM,
+                })
+                if (bridgeRes.changed) {
+                  json = bridgeRes.json
+                  changed = true
+                  if (bridgeRes.bridgedTools) {
+                    bridgedUpfront = true
+                    upfrontBridgeToolNames = bridgeRes.allowedToolNames
+                  }
                 }
               }
             }
@@ -531,6 +644,23 @@ export function loaderHook(input, options = {}) {
         // 明确不可用模型：本地 404，一次 fetch 都不发
         if (unavailableModel !== null) {
           return modelUnavailableResponse(unavailableModel)
+        }
+
+        /**
+         * 桥接响应时的重问选项：空回复（只有 reasoning）与过早 length 截断时，
+         * 用**同一请求**重新出网（每次重新签 uskey）。
+         */
+        const bridgeOptionsFor = (payload) => {
+          let maxTokens = askedMaxTokens
+          if (!maxTokens && typeof payload === "string") {
+            try {
+              const j = JSON.parse(payload)
+              maxTokens = Number(j?.max_tokens ?? j?.max_completion_tokens ?? j?.max_output_tokens ?? 0) || 0
+            } catch {
+              /* 非 JSON 用 0 */
+            }
+          }
+          return { format: "xml", maxTokens, retry: () => callUpstream(payload) }
         }
 
         /**
@@ -549,11 +679,12 @@ export function loaderHook(input, options = {}) {
           }
           if (canonicalModelId(json?.model) !== DEFAULT_MODEL) return null
           try {
-            const retry = await callUpstream(JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL }))
+            const retryPayload = JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL })
+            const retry = await callUpstream(retryPayload)
             if (!retry.ok) return null
             const streamed = normalizeStreaming(retry)
             if (bridgedUpfront) {
-              return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, { format: "xml" })
+              return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(retryPayload))
             }
             return streamed
           } catch {
@@ -574,7 +705,7 @@ export function loaderHook(input, options = {}) {
         if (response.ok) {
           const streamed = normalizeStreaming(response)
           if (bridgedUpfront) {
-            return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, { format: "xml" })
+            return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(body))
           }
           return streamed
         }
@@ -593,9 +724,8 @@ export function loaderHook(input, options = {}) {
             "X-Magpie-Sign-In": "expired",
           })
         }
-        if (RISK_BLOCK.test(text)) {
-          // 风控可重试：换新 uskey 就能过，交给宿主重试
-          return riskBlockedResponse(text)
+        if (!upstream.enabled && RISK_BLOCK.test(text)) {
+          return riskBlockedResponse(text, creds)
         }
         // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
         // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。
@@ -607,7 +737,7 @@ export function loaderHook(input, options = {}) {
           // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
           return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
         }
-        if (response.status === 403 && CONTENT_FILTER_TEXT.test(text)) {
+        if (!upstream.enabled && response.status === 403 && CONTENT_FILTER_TEXT.test(text)) {
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
         // 其余原样透出

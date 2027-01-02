@@ -3,6 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.18 — 2027-01-02
+
+**修（工具调用原始文本泄漏、空回复/截断重问、设备风控误伤、恢复自定义上游）**
+
+- `src/marvis/tool-bridge.mjs`：解析器重写，恢复 0.2.67 的变体兼容 —— `<tool_call name="…">{…}</tool_call>`（JSON 只有参数）、`<parameter>`、DSML（calls / invoke / parameter / `string="false"`）、裸 DSML calls、只有开标签的残片都能还原成标准 `tool_calls`；同一响应内按 name+arguments 去重保序，普通正文与 reasoning 不参与解析，块外/残片不再残留在正文；白名单仍 fail-closed；已有原生 `tool_calls` 时合并且索引不冲突；流式仍逐片转发 reasoning
+- `src/marvis/tool-bridge.mjs` + `src/hooks/loader.mjs`：恢复空回复重问（只有 reasoning 没有正文/工具调用，最多重问 2 次）与过早 `length` 截断重问（`completion_tokens` 明显小于 `max_tokens`，重问 1 次，丢弃截断正文）；`unwrapBridgedResponse` 新增 `retry` / `maxTokens` / `emptyReplyRetries` / `prematureLengthRetries` / `retryDelayMs` 可选参数；重问用同一请求重新出网（每次重新签 uskey），只发一次 finish 与 `[DONE]`，重问失败回退原结果；SSE 与非流式 JSON 都支持
+- `src/marvis/fingerprint.mjs` / `login.mjs` / `qimei-online.mjs` / `virtual-device.mjs` / `src/hooks/methods.mjs`：2027-01-02 实测上游只接受官方客户端真机设备（guid + 客户端 qimei36 成对），插件虚拟设备即使注册 qimei36 配对也会被 4100404 拒。QQ/微信/手动粘贴登录改为：本机有官方客户端设备时优先使用客户端真机 guid；没有客户端时用虚拟 guid，登录成功后先 `ensureQimei36Online` 注册配对并做一次真实最小 chat 探测，只有 2xx 才允许宿主保存账号，失败抛清晰中文错误（提示装官方客户端/从本机 Marvis 导入），不再落盘死账号；`qimei36()` 客户端指缺时回退到已注册配对/env/本机 SDK；新增 `describeDevice()` 诊断（不含 openid/token/qimei 明文）
+- `src/hooks/loader.mjs`：4100404 错误分流改造 —— 虚拟设备被拒 → 401 `risk_blocked` + `X-Magpie-Sign-In: expired`（让宿主标账号失效并 failover，不再 503 连打 7 次约 37 秒）；客户端真机设备齐全但仍被临时风控 → 400 `risk_blocked`（不可重试、不标登录失效）；客户端设备缺 qimei36 → 401 + expired 并提示补指纹；删除误导性的「装 beacon_wrapper.dll」文案
+- 恢复 `MARVIS_UPSTREAM_*` 自定义 OpenAI-compatible 上游逃生口（0.3.10 同步时丢失，README 仍宣传）：`src/context.mjs` 增加 `upstreamSettings()`，`src/hooks/config.mjs` / `providerModels()` 跟随自定义 base，`src/hooks/loader.mjs` 支持 base 替换、可选 Bearer / 账号头 / 账号字段 / 模型覆盖，实名剥离 Marvis 专用头且不出 uskey；自定义上游跳过 Hello 文本桥接（保留原生 system / tools）；恢复 `tests/upstream-override.test.mjs`（7 项）
+- 测试：新增 `tests/tool-bridge-parse.test.mjs`（17 项）、`tests/tool-bridge-retry.test.mjs`（14 项）、`tests/login-device.test.mjs`、`tests/upstream-override.test.mjs`（7 项）；`tests/manual-paste-login.test.mjs` 固定模拟客户端真机设备以适配 CI 无客户端环境；`tests/loader-model-support.test.mjs` 的 4100404 用例改为新分流（虚拟设备 401 expired / 真机 400 / 缺指纹 401）；全量 290 项（286 过、4 skip、0 失败）
+
 ## 0.3.17 — 2027-01-02
 
 **改（模型显示名去掉 `marvis-` 前缀，直接用可读模型名）**
