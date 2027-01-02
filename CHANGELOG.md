@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.21 — 2027-01-02
+
+**修（4100406 上游限流窗口改走 Magpie `policyRefusal` 语义：账号零冷却、路由组立即切换下一成员、单模型快速返回，不再走 429 `rateRest` 空转 56s）**
+
+- `src/hooks/loader.mjs` 持续 `4100406` 的最终返回从 `429 rate_limit_exceeded` 改为 **`400` + `error.type: "content_filter"` + `error.code: "rate_policy"`**，文案明确说明是「账号级临时限流窗口，非密钥失效、非提示词内容违规」。依据（Magpie 源码 + 本机 `routing.jsonl` 双重实测）：① 回 429 会落入 `failRate` 的 `rateRest` 冷却梯度与 `sink` 下沉，0.3.20 实测插件每跳只花 0.1s 但 Magpie 仍 **8 次 tries、空转 56s** 才放弃（0.3.19 叠内层睡眠更是 62s / 9 次上游请求）；② `code` 匹配 Magpie `policyCode`（`^[a-z]+_policy$`）且 `type: "content_filter"`，命中 `policyRefusal` → `failRefused`、`By: "off"`、`Rest: nil`——**不冷却账号、不计失败、不重复死磕本账号**，路由组只问本插件 1 次即切换下一个成员（`plugin_content_filter_test.go` 契约），单模型约 1s 快速返回。同时修正了 0.3.18 原 `code: "content_filtered"` 不在 Magpie `filterReasons` 键里（只能落 `failOther`、触发账号失败计数冷却、分组时无法按拒绝语义切换）的问题；真正的 `permission_error` 仍保留原 403 `content_filtered` 不变
+- 测试：`tests/tool-bridge-stability.test.mjs` 更新持续 4100406 断言（400、`rate_policy`、`content_filter`、文案与 1 次出网），删除 0.3.19/0.3.20 过时的 429 断言用例；`options.rateLimitRetryDelaysMs` 显式插件内重试能力保留
+
 ## 0.3.20 — 2027-01-02
 
 **修（4100406 限流内外层重试叠乘：62 秒 / 9 次上游空打收敛为约 16 秒 / 3~4 次；ECONNRESET 重试同样去叠乘）**
