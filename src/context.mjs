@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.10"
+export const PLUGIN_VERSION = "0.3.11"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"

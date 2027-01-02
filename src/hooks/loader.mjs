@@ -64,6 +64,51 @@ const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
 const LARGE_CONTEXT_MODEL = "deepseek-v4-pro-external"
 
 /**
+ * 2027-01-01 20:10+ 起上游 `/v1/chat/completions` 对本地直连一律 4100406（官方客户端 agent.run
+ * 已迁云端长连接）；同网关 `/v1/messages` 仍接受 OpenAI 形状请求且原生支持 tools。
+ */
+const CHAT_COMPLETIONS_PATH_RX = /\/chat\/completions\b/
+
+/**
+ * `/v1/messages` 上还活着的内部槽位（5104002 时按顺序换一个重发）：
+ * 其余 DeepSeek / 混元槽位「模型在册、后端没了」，稳定回 500 5104002。
+ */
+const ALIVE_FALLBACK_MODELS = ["main-auto", "qwen-memory-compression-int8", "observation-compress-model"]
+const DEAD_MODEL_TTL_MS = 10 * 60 * 1000
+/** @type {Map<string, number>} 5104002 槽位 → 到期时间；main-auto 按 prompt 路由不缓存 */
+const deadModelUntil = new Map()
+
+function isDeadModel(model) {
+  const until = deadModelUntil.get(String(model ?? ""))
+  return Boolean(until && Date.now() < until)
+}
+
+function markDeadModel(model) {
+  const id = String(model ?? "")
+  if (!id || ALIVE_FALLBACK_MODELS.includes(id)) return
+  deadModelUntil.set(id, Date.now() + DEAD_MODEL_TTL_MS)
+}
+
+/** 测试用：清空 5104002 死槽缓存 */
+export function resetDeadModelCache() {
+  deadModelUntil.clear()
+}
+
+/** `/v1/messages` 拒收 role:"developer"（400 3000101），统一并成 system */
+function normalizeDeveloperRoles(messages) {
+  if (!Array.isArray(messages)) return messages
+  let changed = false
+  const out = messages.map((m) => {
+    if (m && typeof m === "object" && m.role === "developer") {
+      changed = true
+      return { ...m, role: "system" }
+    }
+    return m
+  })
+  return changed ? out : messages
+}
+
+/**
  * Marvis 的内容过滤拦的是「**system 首行 + 词对 + 单个空格**」（issue #22 / #26）。
  *
  * 2026-11-15 首次定位 + 2026-11-16 复测（直打上游，只换 system prompt 第一句）：
@@ -889,6 +934,9 @@ export function loaderHook(input, options = {}) {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
         const firstLine = firstLineOption(input, options)
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
+        // 2027-01-01 起上游 /v1/chat/completions 对本地直连一律 4100406，改打同网关仍可用的 /v1/messages
+        const upstreamUrl = url.replace(CHAT_COMPLETIONS_PATH_RX, "/messages")
+        let wantsStream = false
 
         // 非补全请求（/models 之类）原样放行 —— 上游没有这个端点，交给上层兜底。
         // 三种补全协议都要进来：/chat/completions、/messages（Anthropic）、/responses，
@@ -961,18 +1009,23 @@ export function loaderHook(input, options = {}) {
             delete merged["content-encoding"]
             delete merged["Content-Encoding"]
           }
-          return fetch(url, { ...init, body: payload, headers: merged })
+          return fetch(upstreamUrl, { ...init, body: payload, headers: merged })
         }
 
-        /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
+        /** 上游 `/v1/messages` 流式回 text/event-stream、非流式回 text/plain（JSON）—— 按请求 stream 标志归一 content-type */
         const normalizeStreaming = (res) => {
+          if (!res.body) return res
           const ct = res.headers.get("content-type") ?? ""
-          if (res.body && !/event-stream/i.test(ct)) {
+          if (wantsStream) {
+            if (/event-stream/i.test(ct)) return res
             const headers = new Headers(res.headers)
             headers.set("content-type", "text/event-stream; charset=utf-8")
             return new Response(res.body, { status: res.status, headers })
           }
-          return res
+          if (/json/i.test(ct)) return res
+          const headers = new Headers(res.headers)
+          headers.set("content-type", "application/json; charset=utf-8")
+          return new Response(res.body, { status: res.status, headers })
         }
 
         /**
@@ -1012,6 +1065,42 @@ export function loaderHook(input, options = {}) {
             if (budget) touchCallerBudget(budget)
             return null
           }
+        }
+
+        /**
+         * `/v1/messages` 槽位后端已下线（500 5104002）时，换还活着的内部槽位重发（每次现签新 uskey）。
+         * 成功返回归一后的响应；全部失败返回 null，由调用方按原响应透出 5104002。
+         */
+        const retryWithAliveSlot = async (budget, currentModel) => {
+          const base = lastOutboundJson ?? normalizedBaseJson
+          if (!base || typeof base !== "object") return null
+          for (const alt of ALIVE_FALLBACK_MODELS) {
+            if (alt === currentModel) continue
+            if (budget && budget.totalAttempts >= budget.maxAttempts) return null
+            try {
+              if (budget) {
+                budget.totalAttempts += 1
+                touchCallerBudget(budget)
+              }
+              const retry = await callUpstream(JSON.stringify({ ...base, model: alt }), {
+                alignPlatformHeaders: nativeContractUpfront,
+              })
+              if (budget) touchCallerBudget(budget)
+              if (retry.ok) {
+                if (budget) clearCallerBudget(budget)
+                const streamed = normalizeStreaming(retry)
+                if (bridgedUpfront) {
+                  return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, { format: upfrontBridgeFormat })
+                }
+                return muxedUpfront ? unwrapMultiplexedResponse(streamed, upfrontMuxToolName) : streamed
+              }
+              const altText = await retry.clone().text().catch(() => "")
+              if (!(retry.status === 500 && /5104002/.test(altText))) return null
+            } catch {
+              if (budget) touchCallerBudget(budget)
+            }
+          }
+          return null
         }
 
         let endpointPath = "/v1/chat/completions"
@@ -1073,6 +1162,7 @@ export function loaderHook(input, options = {}) {
           }
           if (json && typeof json === "object") {
             requestedModel = typeof json.model === "string" ? json.model : String(json.model ?? "")
+            wantsStream = json.stream === true
             let changed = false
             const canonical = canonicalModelId(json.model)
             if (canonical !== json.model) {
@@ -1085,6 +1175,14 @@ export function loaderHook(input, options = {}) {
               unavailableModel = String(json.model)
             }
             if (unavailableModel === null) {
+              // 已知后端下线的槽位（10 分钟内 5104002）直接改发还活着的槽位，省一次必失败往返
+              if (isDeadModel(canonical)) {
+                const alt = ALIVE_FALLBACK_MODELS.find((m) => m !== canonical)
+                if (alt) {
+                  json.model = alt
+                  changed = true
+                }
+              }
               // Marvis 要求每个工具 parameters 显式 type:"object"；
               // DSH 的部分工具省略了它，缺一个就 400 invalid parameter。
               const tools = normalizeTools(json.tools)
@@ -1098,6 +1196,11 @@ export function loaderHook(input, options = {}) {
                 const messages = await normalizeMessages(json.messages)
                 if (messages !== json.messages) {
                   json.messages = messages
+                  changed = true
+                }
+                const roles = normalizeDeveloperRoles(json.messages)
+                if (roles !== json.messages) {
+                  json.messages = roles
                   changed = true
                 }
               } catch (err) {
@@ -1313,6 +1416,14 @@ export function loaderHook(input, options = {}) {
             text = await response.clone().text()
           } catch {
             /* 读不出来就按状态码判 */
+          }
+
+          // 2027-01-01 起 `/v1/messages` 上除内部槽位外的后端均已下线（5104002 RPC 报错）——
+          // 记住死槽（10 分钟内不再先试）并换还活着的槽位重发。
+          if (response.status === 500 && /5104002/.test(text)) {
+            markDeadModel(canonicalModelId(normalizedBaseJson?.model))
+            const retried = await retryWithAliveSlot(budget, canonicalModelId(lastOutboundJson?.model))
+            if (retried) return retried
           }
 
           // 真实终态错误：401 / 风控 / 模型级错误（先于 400 上下文与 403 内容过滤判定）

@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.11 — 2027-01-02
+
+**修（2027-01-01 20:10 起上游 `/v1/chat/completions` 对本地直连全量 4100406：改打同网关 `/v1/messages`，原生 tools + 活槽兜底）**
+
+- `src/hooks/loader.mjs`：所有 `/chat/completions` 请求改写为同网关 `/v1/messages`（OpenAI 形状 body，`system` / `tools` / 流式原样透传，不再注入官方模板前缀或文本桥接）
+- 除内部槽位外的后端已下线（500 `5104002`）：依次换还活着的槽位 `main-auto` → `qwen-memory-compression-int8` → `observation-compress-model` 重发（每次现签新 uskey，`busInfo` 的 model 跟着换）；显式槽位撞到 `5104002` 后 10 分钟内直接发活槽，`main-auto` 按 prompt 路由不缓存
+- `/v1/messages` 拒收 `role:"developer"`（400 `3000101`）：出网前归一为 `system`；响应 `content-type` 按请求 `stream` 归一（非流式 `text/plain` → `application/json`，流式 → `text/event-stream`）
+- `scripts/publish-npm.mjs` 包名改回 `magpie-marvis`（同步上游时误带成 `@jixing475/magpie-marvis`，与 package.json / registry-entry 不一致）；`scripts/probe-served-model.mjs` 改打 `/v1/messages` 并读 `marvis-routed-model` 头
+- 回归：新增 `tests/v1-messages-fallback.test.mjs` 7 项（改道 / 5104002 换活槽现签 / 死槽缓存 / main-auto 不缓存 / 全失败透传 / content-type / developer 归一）；全量 321 项（311 过、4 skip、6 失败为 Windows 下 forbidden-evidence-hardening 既有基线）；真实账号端到端：非流式带 tools 200（2.0s）、流式 200（0.9s）、developer 200
+
 ## 0.2.70 — 2027-01-01
 
 **修（2027-01-01 18:29 起上游要求 system 前缀必须包含「## Windows 环境身份补充」段，旧 3356 字前缀全被 4100406 拒，客户端表现为 400 upstream_request_rejected）**

@@ -9,7 +9,7 @@
 // 所以供应商关掉、magpie 没开都能跑；也不动任何配置，只读本机的账号文件。
 //
 // 用法：
-//   node scripts/probe-served-model.mjs                       # 全部账号 × 两个槽位
+//   node scripts/probe-served-model.mjs                       # 全部账号 × 默认槽位（main-auto）
 //   node scripts/probe-served-model.mjs --slots main-auto     # 只测某个槽位
 //   node scripts/probe-served-model.mjs --json                # 机器可读
 //
@@ -22,7 +22,7 @@ import { join } from "node:path"
 import { llmHeaders } from "../src/marvis/protocol.mjs"
 import { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel } from "../src/context.mjs"
 
-const DEFAULT_SLOTS = ["main-auto", "deepseek-v4-pro-external"]
+const DEFAULT_SLOTS = ["main-auto"]
 const TIMEOUT_MS = 60_000
 
 function parseArgs(argv) {
@@ -82,7 +82,7 @@ function accounts() {
  *   不是要给宿主转发的响应。
  */
 async function servedModel(acct, slot) {
-  const res = await fetch(`${BASE_V1}/chat/completions`, {
+  const res = await fetch(`${BASE_V1}/messages`, {
     method: "POST",
     headers: await llmHeaders(acct, { model: slot, scene: "agent_chat", agentTag: "main" }),
     body: JSON.stringify({
@@ -94,6 +94,7 @@ async function servedModel(acct, slot) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
   if (!res.ok) return { status: res.status, served: null, error: (await res.text()).slice(0, 160) }
+  const routed = res.headers.get("marvis-routed-model") || res.headers.get("marvis-actual-model")
   const reader = res.body?.getReader()
   const decoder = new TextDecoder()
   let text = ""
@@ -107,7 +108,7 @@ async function servedModel(acct, slot) {
   } finally {
     await reader?.cancel().catch(() => {})
   }
-  const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
+  const served = routed || (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] || null
   return { status: res.status, served, error: null }
 }
 
