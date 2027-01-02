@@ -44,7 +44,7 @@ test("两条 4.1f 条目并存，但归一到不同槽位", () => {
     canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
     "两条条目不能塌成同一个槽位（塌了就不是替代路由了）",
   )
-  assert.equal(displayModelId("deepseek-v4-pro-external"), "marvis-deepseek-v4.1-flash-261017")
+  assert.equal(displayModelId("deepseek-v4-pro-external"), "Deepseek V4.1 Flash 261017")
   assert.equal(displayModelId("deepseek-v4-pro-external"), DISPLAY_BY_SLOT["deepseek-v4-pro-external"])
 })
 
@@ -59,15 +59,16 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
   }
 })
 
-test("模型显示名是 marvis- 品牌前缀 + 真实模型名（小写连字符），能看出背后是什么模型", () => {
+test("模型显示名不带 marvis- 前缀，直接用可读模型名（如 Deepseek V4.1 Flash 1214 / Hy 4.1 Flash）", () => {
   for (const [slot, name] of Object.entries(DISPLAY_BY_SLOT)) {
-    assert.match(name, /^marvis-[a-z0-9.-]+$/, `槽位 ${slot} 的显示名格式不对：${name}`)
-    assert.doesNotMatch(name, /\s/, `槽位 ${slot} 的显示名不能带空白：${name}`)
+    assert.ok(name.length > 0, `槽位 ${slot} 的显示名为空`)
+    assert.doesNotMatch(name, /^marvis-/i, `槽位 ${slot} 的显示名不能带 marvis- 前缀：${name}`)
   }
-  assert.equal(DISPLAY_BY_SLOT["hy4"], "marvis-hunyuan-hy4")
-  assert.equal(DISPLAY_BY_SLOT["hy4-flash"], "marvis-hunyuan-hy4.1-flash")
-  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-h20"], "marvis-deepseek-v4.1-flash-h20")
-  assert.equal(DISPLAY_BY_SLOT["venus-vision-llm"], "marvis-qwen3-vision")
+  assert.equal(DISPLAY_BY_SLOT["hy4"], "Hy 4")
+  assert.equal(DISPLAY_BY_SLOT["hy4-flash"], "Hy 4.1 Flash")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4-flash-official"], "Deepseek V4.1 Flash 1214")
+  assert.equal(DISPLAY_BY_SLOT["deepseek-v4.1-flash-h20"], "Deepseek V4.1 Flash H20")
+  assert.equal(DISPLAY_BY_SLOT["venus-vision-llm"], "Qwen3 Vision")
 })
 
 test("0.3.14 的纯代号包装名仍然归一（改名不打断已有路由/勾选）", () => {
@@ -77,7 +78,8 @@ test("0.3.14 的纯代号包装名仍然归一（改名不打断已有路由/勾
   assert.equal(canonicalModelId("marvis-auto"), "main-auto")
 })
 
-test("HY4 Flash 显示名改为 HY4.1 Flash，旧名与 hy4.1-flash 仍归一（槽位名不变）", () => {
+test("HY4 Flash 显示名改为 Hy 4.1 Flash，旧名与 hy4.1-flash 仍归一（槽位名不变）", () => {
+  assert.equal(canonicalModelId("Hy 4.1 Flash"), "hy4-flash")
   assert.equal(canonicalModelId("marvis-hunyuan-hy4.1-flash"), "hy4-flash")
   assert.equal(canonicalModelId("marvis-hunyuan-hy4-flash"), "hy4-flash")
   assert.equal(canonicalModelId("hy4.1-flash"), "hy4-flash")
@@ -87,4 +89,12 @@ test("已移除的国外槽位（claude / gpt）归一后命中 denylist", () =>
   for (const name of ["marvis-claude-sonnet-4-6", "marvis-claude-opus-4-6", "marvis-gpt-5.4"]) {
     assert.equal(isUnavailableModel(name), true, `${name} 必须本地 404`)
   }
+})
+
+test("0.3.15/0.3.16 的 marvis-* 显示名仍归一（改名不打断已有路由）", () => {
+  assert.equal(canonicalModelId("marvis-deepseek-v4.1-flash-auto"), "main-auto")
+  assert.equal(canonicalModelId("marvis-deepseek-v4.1-flash-1214"), "deepseek-v4-flash-official")
+  assert.equal(canonicalModelId("marvis-hunyuan-vision-2.0"), "hunyuan-turbos-vision")
+  assert.equal(canonicalModelId("marvis-hunyuan-hy4"), "hy4")
+  assert.equal(canonicalModelId("marvis-qwen3-vision"), "venus-vision-llm")
 })

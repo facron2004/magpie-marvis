@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.16"
+export const PLUGIN_VERSION = "0.3.17"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
@@ -97,8 +97,8 @@ const TABLE = [
   // ⚠ 上下文窗口：实测 main-auto 发 400,000 字符（190,511 tokens）返回 200，
   //   已远超 config_defaults.yaml 声明的 128k —— 所以按 1M 声明（用户要求，出问题再调）。
   // ⚠ 2026-11-06 逐槽位实测（每槽连发 5 次、5 种不同难度提示词，路由 100% 稳定）。
-  //   显示名 = `marvis-` 前缀 + 真实模型名（小写连字符），既带 Marvis 品牌包装，
-  //   又让人一眼看出背后是什么模型；真实槽位名仍写进 id（apiId），上游只认槽位名。
+  //   显示名 = 可读模型名（不带 `marvis-` 前缀，如 `Deepseek V4.1 Flash 1214`、`Hy 4.1 Flash`）；
+  //   真实槽位名仍写进 id（apiId），上游只认槽位名。
   // ⚠ 真实模型 id 不能直接当 `model` 传（会 400 无效模型id），只能填槽位名。
   //
   // 为什么不列 file-auto / computer-auto / browser-auto / app-auto：
@@ -112,7 +112,7 @@ const TABLE = [
   //   全部 400 `4130001 无效模型id`（或 500），整批从目录移除；旧显示名仍归一后本地 404。
 
   // ── DeepSeek ────────────────────────────────────────────────
-  ["main-auto", "marvis-deepseek-v4.1-flash-auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["main-auto", "Deepseek V4.1 Flash Auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   // ⚠ 2026-11-13 实测：`deepseek-v4-pro-external` 回的是 `deepseek-v4-1-flash-261017`，
   //   不是名字暗示的 pro —— 留这条的理由：auto 家族（main-auto / file-auto / computer-auto /
   //   browser-auto）在服务端是**按账号**改路由的，这条固定映射不受影响，可作为替代槽位。
@@ -122,26 +122,26 @@ const TABLE = [
   //   所以别把任何具体名字写死成「降级落点」；判定只认响应体里的 `model`，
   //   自查用 `node scripts/probe-served-model.mjs`。
   //
-  // ⚠ 显示名必须纯 ASCII、不含空格/全角括号（用户实测 VS Code Copilot 选带空格/中文的
-  //   模型名会在回复阶段卡住，DSH 下正常，见 issue #15）。旧的全部显示名都在
+  // ⚠ 显示名直接用可读模型名（2027-01-02 用户要求去掉 marvis- 前缀，如 `Deepseek V4.1
+  //   Flash 1214`、`Hy 4.1 Flash`）。旧的全部显示名（含 0.3.15/0.3.16 的 `marvis-*`）都在
   //   LEGACY_DISPLAY_ALIASES 里映射到槽位，老路由不打断。
-  ["deepseek-v4-pro-external", "marvis-deepseek-v4.1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
-  ["hy3-preview-agent", "marvis-deepseek-v4-flash-260731", 1_000_000, { reasoning: true, tools: true }],
+  ["deepseek-v4-pro-external", "Deepseek V4.1 Flash 261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["hy3-preview-agent", "Deepseek V4 Flash 260731", 1_000_000, { reasoning: true, tools: true }],
 
   // ── 其他厂商（品牌前缀 + 真实模型名；旧显示名保留在 LEGACY_DISPLAY_ALIASES 里做兼容） ──
-  ["hy3-preview-agent-real", "marvis-hunyuan-hy3", 1_000_000, { reasoning: true, tools: true }],
-  ["hunyuan-turbos-vision", "marvis-hunyuan-vision-2.0", 32_000, { vision: true }],
+  ["hy3-preview-agent-real", "Hy 3", 1_000_000, { reasoning: true, tools: true }],
+  ["hunyuan-turbos-vision", "Hunyuan Vision 2.0", 32_000, { vision: true }],
 
   // ── 2027-01-01 逐槽位实测补录（我们分支的探针结果，上游 0.3.10 的表还是 2026-11 的）──
-  ["deepseek-v4.1-flash-external", "marvis-deepseek-v4.1-flash-1017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
-  ["deepseek-v4-flash-volcengine", "marvis-deepseek-v4-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
-  ["hy4", "marvis-hunyuan-hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4"] }],
+  ["deepseek-v4.1-flash-external", "Deepseek V4.1 Flash 1017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  ["deepseek-v4-flash-volcengine", "Deepseek V4 Flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
+  ["hy4", "Hy 4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4"] }],
   // 2027-01-02 用户实测：上游 `hy4-flash` 槽位实际就是 HY4.1 Flash（客户端文案也写 Hy4.1 flash），
   //   槽位名不变（改了上游会 400），只改显示名。
-  ["hy4-flash", "marvis-hunyuan-hy4.1-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4-flash"] }],
-  ["venus-vision-llm", "marvis-qwen3-vision", 32_000, { vision: true, tools: true }],
-  ["deepseek-v4-flash-official", "marvis-deepseek-v4.1-flash-1214", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
-  ["deepseek-v4.1-flash-h20", "marvis-deepseek-v4.1-flash-h20", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  ["hy4-flash", "Hy 4.1 Flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4-flash"] }],
+  ["venus-vision-llm", "Qwen3 Vision", 32_000, { vision: true, tools: true }],
+  ["deepseek-v4-flash-official", "Deepseek V4.1 Flash 1214", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
+  ["deepseek-v4.1-flash-h20", "Deepseek V4.1 Flash H20", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
   ]
 
 /**
@@ -185,7 +185,7 @@ export const MODEL_ALIASES = Object.freeze(
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
  *
- * 显示名已包装成 `marvis-*`（品牌前缀 + 真实模型名），不能拿 DISPLAY_BY_SLOT 去比；
+ * 显示名已改为可读模型名（如 `Deepseek V4.1 Flash 1214`），不能拿 DISPLAY_BY_SLOT 去比；
  * 这里保留真实上游模型名（旧显示名里的真实模型名，去掉了我们当年加的 `-antidowngrade` 后缀）。
  *
  * @param {string} slot
@@ -210,7 +210,7 @@ export function expectedServedModel(slot) {
   return SERVED_BY_SLOT[slot] ?? slot
 }
 
-/** 槽位名 → 卡片/路由上显示的包装名（`marvis-` 前缀 + 真实模型名） */
+/** 槽位名 → 卡片/路由上显示的模型名（可读名，不带 `marvis-` 前缀） */
 export const DISPLAY_BY_SLOT = Object.freeze(
   Object.fromEntries(TABLE.map(([slot, name]) => [slot, name])),
 )
@@ -220,9 +220,10 @@ export const DISPLAY_BY_SLOT = Object.freeze(
  *
  * ⚠ 与 `MODEL_ALIASES`（数字下标）分开：那个锁的是 TABLE 位置契约，这个只管改过名的条目。
  *
- * 0.3.15 起显示名是「marvis- 品牌前缀 + 真实模型名」（方便辨认背后是什么模型）；
- * 0.3.14 的 marvis-auto / marvis-ultra 等纯代号、以及更早的真实模型名显示名，
- * 都继续归一成槽位，老路由 / 老配置不会被打断（不归一就会把旧显示名原样发给上游 → 400）。
+ * 0.3.17 起显示名是「可读模型名」（不带 marvis- 前缀，如 `Hy 4.1 Flash`）；
+ * 0.3.15/0.3.16 的 marvis-* 显示名、0.3.14 的 marvis-auto / marvis-ultra 等纯代号、
+ * 以及更早的真实模型名显示名，都继续归一成槽位，老路由 / 老配置不会被打断
+ * （不归一就会把旧显示名原样发给上游 → 400）。
  */
 const LEGACY_DISPLAY_ALIASES = Object.freeze({
   // 2027-01-01 实测：main-auto 现在按难度路由，显示名不再固定为 261017 版
@@ -260,6 +261,19 @@ const LEGACY_DISPLAY_ALIASES = Object.freeze({
   "marvis-claude-sonnet-4-6": "claude-sonnet-4-6",
   "marvis-claude-opus-4-6": "claude-opus-4-6",
   "marvis-gpt-5.4": "gpt-5.4",
+  // 0.3.15 / 0.3.16 的 `marvis-*` 显示名（0.3.17 改为不带前缀的可读模型名，老路由兼容）
+  "marvis-deepseek-v4.1-flash-auto": "main-auto",
+  "marvis-deepseek-v4.1-flash-261017": "deepseek-v4-pro-external",
+  "marvis-deepseek-v4-flash-260731": "hy3-preview-agent",
+  "marvis-hunyuan-hy3": "hy3-preview-agent-real",
+  "marvis-hunyuan-vision-2.0": "hunyuan-turbos-vision",
+  "marvis-deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-external",
+  "marvis-deepseek-v4-flash": "deepseek-v4-flash-volcengine",
+  "marvis-hunyuan-hy4": "hy4",
+  "marvis-hunyuan-hy4.1-flash": "hy4-flash",
+  "marvis-qwen3-vision": "venus-vision-llm",
+  "marvis-deepseek-v4.1-flash-1214": "deepseek-v4-flash-official",
+  "marvis-deepseek-v4.1-flash-h20": "deepseek-v4.1-flash-h20",
   "marvis-vision": "hunyuan-turbos-vision",
   "marvis-flash": "deepseek-v4.1-flash-external",
   "marvis-flash-lite": "deepseek-v4-flash-volcengine",

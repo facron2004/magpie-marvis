@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.17 — 2027-01-02
+
+**改（模型显示名去掉 `marvis-` 前缀，直接用可读模型名）**
+
+- 12 条模型显示名改为可读名：`Deepseek V4.1 Flash Auto` / `Deepseek V4.1 Flash 261017` / `Deepseek V4 Flash 260731` / `Hy 3` / `Hunyuan Vision 2.0` / `Deepseek V4.1 Flash 1017` / `Deepseek V4 Flash` / `Hy 4` / `Hy 4.1 Flash` / `Qwen3 Vision` / `Deepseek V4.1 Flash 1214` / `Deepseek V4.1 Flash H20`；上游槽位（`apiId`）不变
+- 0.3.15/0.3.16 的 `marvis-*` 显示名全部保留在 `LEGACY_DISPLAY_ALIASES` 归一成槽位，旧路由 / 旧配置升级后继续可用；README / `registry-entry.json` 同步
+
 ## 0.3.16 — 2027-01-02
 
 **改（HY4 Flash 显示名改为 `marvis-hunyuan-hy4.1-flash`；移除实测 400 的国外槽位）**
