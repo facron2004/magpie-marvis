@@ -58,7 +58,7 @@ function accounts() {
   }
   const list = []
   for (const [key, v] of Object.entries(json ?? {})) {
-    if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
+    if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     list.push({
       key,
@@ -126,7 +126,7 @@ for (const { accountId, acct } of list) {
   for (const slot of args.slots) {
     // 没在 TABLE 里声明的槽位（file-auto / app-auto …）没有「应该服务什么」可言：
     // 它们由服务端按槽位固定映射，实测是唯一判据 —— 别拿槽位名当期望值，否则全是假报警。
-    const declared = slot in DISPLAY_BY_SLOT ? expectedServedModel(slot) : null
+    const declared = slot === "main-auto" || !(slot in DISPLAY_BY_SLOT) ? null : expectedServedModel(slot)
     let r
     try {
       r = await servedModel(acct, slot)

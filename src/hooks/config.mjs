@@ -80,6 +80,20 @@ function isBareIndex(value) {
 }
 
 /**
+ * 用户条目是不是**这一条默认模型本身**（键 / id / apiId 就是默认显示名或槽位名）。
+ *
+ * ⚠ 旧模型名（如 DeepSeek V4.1 Flash 1017）经 LEGACY_DISPLAY_ALIASES 也归一到 main-auto，
+ *   但它们不是同一条模型：若拿旧条目字段覆盖默认，32k/无工具的老条目会把 auto 的能力改坏。
+ *   所以别名折叠只用默认值，只有同一条模型才保留用户改过的字段。
+ */
+function isExactDefaultEntry(defaultModel, matched, ...values) {
+  const allowed = new Set(
+    [matched, defaultModel?.id, defaultModel?.apiId].filter(Boolean).map((v) => String(v).trim()),
+  )
+  return values.some((v) => allowed.has(trimmedText(v)))
+}
+
+/**
  * 从候选值里挑一个能当模型键的：非空、且不是纯数字下标。
  * 越界的纯数字下标没有名字可用，不能拿它当键（否则路由里显示 `9`、上游 400）。
  */
@@ -171,11 +185,15 @@ export function mergeModels(defaults, user) {
       const hasOwnId = um.id !== undefined && um.id !== null && um.id !== ""
       const matched = hasOwnId
         ? matchDefaultKey(defaults, um.id, um.apiId)
-        : positional && defaults[positional]
+        : Array.isArray(user) && user.length === defaultIds.length && positional && defaults[positional]
           ? positional
           : undefined
       if (matched) {
-        out[matched] = mergeModel(um, defaults[matched], matched)
+        if (isExactDefaultEntry(defaults[matched], matched, um.id, um.apiId)) {
+          out[matched] = mergeModel(um, defaults[matched], matched)
+        } else {
+          out[matched] ??= mergeModel(undefined, defaults[matched], matched)
+        }
         seen.add(matched)
         return
       }
@@ -192,7 +210,11 @@ export function mergeModels(defaults, user) {
       // 键可能是显示名、旧槽位名（main-auto）、旧数字下标；都归一成显示名。
       const matched = matchDefaultKey(defaults, key, um.id, um.apiId)
       if (matched) {
-        out[matched] = mergeModel(um, defaults[matched], matched)
+        if (isExactDefaultEntry(defaults[matched], matched, key, um.id, um.apiId)) {
+          out[matched] = mergeModel(um, defaults[matched], matched)
+        } else {
+          out[matched] ??= mergeModel(undefined, defaults[matched], matched)
+        }
         seen.add(matched)
         continue
       }

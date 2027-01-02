@@ -311,9 +311,9 @@ test("L5d 原生契约冷启动自愈：21 工具 + 中途 system + 反引号指
     assert.ok(sseText.includes('"finish_reason":"tool_calls"'))
     assert.equal((sseText.match(/"total_tokens":120/g) ?? []).length, 1)
 
-    const win = getFallbackWindowState(CHAT_URL, "deepseek-v4-pro-external")
+    const win = getFallbackWindowState(CHAT_URL, "main-auto")
     assert.ok(win.nativeContractUntil > Date.now())
-    assert.equal(getFallbackWindowState(CHAT_URL, "main-auto").nativeContractUntil, 0)
+    assert.equal(getFallbackWindowState(CHAT_URL, "qwen-memory-compression-int8").nativeContractUntil, 0)
 
     const before = s.calls.length
     const res2 = await loader.fetch(CHAT_URL, {

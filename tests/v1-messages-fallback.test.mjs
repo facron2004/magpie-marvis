@@ -2,7 +2,8 @@
 //
 // 背景：上游 `/v1/chat/completions` 对本地直连一律 4100406（官方客户端 agent.run 已迁云端长连接），
 // 同网关 `/v1/messages` 仍接受 OpenAI 形状请求且原生支持 tools；但除内部槽位外的后端都已下线，
-// 稳定回 500 5104002。全部离线：mock globalThis.fetch，不发真实请求。
+// 稳定回 500 5104002。0.3.12 起模型表只剩 main-auto / qwen-memory-compression-int8 /
+// observation-compress-model 三条。全部离线：mock globalThis.fetch，不发真实请求。
 
 import test, { afterEach } from "node:test"
 import assert from "node:assert/strict"
@@ -95,7 +96,7 @@ test("chat/completions 请求改打 /v1/messages，system / tools 原样保留�
     ]
     const req = post({
       ...SIMPLE,
-      model: "deepseek-v4.1-flash-external",
+      model: "qwen-memory-compression-int8",
       tools,
       messages: [
         { role: "system", content: "You are a coding agent." },
@@ -107,7 +108,7 @@ test("chat/completions 请求改打 /v1/messages，system / tools 原样保留�
     assert.equal(s.calls.length, 1)
     assert.equal(s.calls[0].url, MESSAGES_URL)
     const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.model, "deepseek-v4.1-flash-external")
+    assert.equal(sent.model, "qwen-memory-compression-int8")
     assert.equal(sent.tools.length, 1)
     assert.equal(sent.messages[0].role, "system")
     assert.equal(sent.messages[0].content, "You are a coding agent.")
@@ -125,13 +126,13 @@ test("5104002 → 换活槽 main-auto 重发，body 与 uskey 都按新模型现
     return n === 1 ? rpc500() : upstreamOk()
   })
   try {
-    const req = post({ ...SIMPLE, model: "deepseek-v4.1-flash-external" })
+    const req = post({ ...SIMPLE, model: "legacy-dead-slot" })
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 200)
     assert.equal(s.calls.length, 2)
     assert.equal(s.calls[0].url, MESSAGES_URL)
     assert.equal(s.calls[1].url, MESSAGES_URL)
-    assert.equal(sentModel(s.calls[0]), "deepseek-v4.1-flash-external")
+    assert.equal(sentModel(s.calls[0]), "legacy-dead-slot")
     assert.equal(sentModel(s.calls[1]), "main-auto")
     const ext0 = JSON.parse(s.calls[0].init.headers["Ual-Access-MarvisExt"])
     const ext1 = JSON.parse(s.calls[1].init.headers["Ual-Access-MarvisExt"])
@@ -142,15 +143,15 @@ test("5104002 → 换活槽 main-auto 重发，body 与 uskey 都按新模型现
   }
 })
 
-test("显式槽位 5104002 后 10 分钟内直接发活槽（不再先试死槽）", async () => {
-  const s = stubFetch((_url, init) => (JSON.parse(init.body).model === "hy4" ? rpc500() : upstreamOk()))
+test("未知槽位 5104002 后 10 分钟内直接发活槽（不再先试死槽）", async () => {
+  const s = stubFetch((_url, init) => (JSON.parse(init.body).model === "legacy-dead-slot" ? rpc500() : upstreamOk()))
   try {
     const loader = await loaderOf()
-    const first = await loader.fetch(CHAT_URL, post({ ...SIMPLE, model: "hy4" }).init)
+    const first = await loader.fetch(CHAT_URL, post({ ...SIMPLE, model: "legacy-dead-slot" }).init)
     assert.equal(first.status, 200)
-    assert.equal(s.calls.length, 2, "首次：hy4 5104002 → main-auto 200")
-    assert.deepEqual([sentModel(s.calls[0]), sentModel(s.calls[1])], ["hy4", "main-auto"])
-    const second = await loader.fetch(CHAT_URL, post({ ...SIMPLE, model: "hy4" }).init)
+    assert.equal(s.calls.length, 2, "首次：legacy-dead-slot 5104002 → main-auto 200")
+    assert.deepEqual([sentModel(s.calls[0]), sentModel(s.calls[1])], ["legacy-dead-slot", "main-auto"])
+    const second = await loader.fetch(CHAT_URL, post({ ...SIMPLE, model: "legacy-dead-slot" }).init)
     assert.equal(second.status, 200)
     assert.equal(s.calls.length, 3, "第二次：死槽缓存命中，直接发 main-auto")
     assert.equal(sentModel(s.calls[2]), "main-auto")
@@ -181,11 +182,11 @@ test("main-auto 5104002 → 换 qwen-memory-compression-int8 成功；main-auto 
 test("所有活槽都 5104002 → 原样透出 500 / 5104002", async () => {
   const s = stubFetch(() => rpc500())
   try {
-    const req = post({ ...SIMPLE, model: "deepseek-v4.1-flash-external" })
+    const req = post({ ...SIMPLE, model: "legacy-dead-slot" })
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 500)
     assert.deepEqual(s.calls.map(sentModel), [
-      "deepseek-v4.1-flash-external",
+      "legacy-dead-slot",
       "main-auto",
       "qwen-memory-compression-int8",
       "observation-compress-model",

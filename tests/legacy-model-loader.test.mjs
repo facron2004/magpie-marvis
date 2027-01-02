@@ -220,8 +220,8 @@ test("上游只说「无效模型id」没有业务码时也归入 404（fetch �
 // ④ TABLE 8 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
 // ─────────────────────────────────────────────────────────────
 
-test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 15)
+test("TABLE 3 条槽位 / 显示名 / 旧下标 0..14 全部放行且出网", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 3)
   assert.equal(Object.keys(MODEL_ALIASES).length, 15)
   assert.equal(DEFAULT_MODEL, "main-auto", "main-auto 仍是内部槽位")
   assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名仍是真实模型名")
@@ -231,7 +231,7 @@ test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", asy
     cases.push([slot, slot], [display, slot])
   }
   for (const [index, slot] of Object.entries(MODEL_ALIASES)) {
-    cases.push([index, slot])
+    cases.push([index, "main-auto"], [slot, "main-auto"])
   }
 
   for (const [model, expectedSlot] of cases) {

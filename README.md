@@ -3,8 +3,8 @@
 **把腾讯 Marvis（应用宝 AI 助手）背后的 DeepSeek V4.1 Flash、DeepSeek V4 Flash、混元 Hy4 和 Qwen3 接进 [magpie](https://usemagpie.ai) / OpenCode —— 不用 API key，用 QQ 或微信登录。**
 
 ```
-9 个模型    auto 自动路由 + DeepSeek ×4 + 混元 Hy4 ×2 + 视觉 ×2
-1M 上下文   七条主力（两条视觉是 32k）
+3 个模型    2027-01-02 实测全量 41 个槽位只剩这 3 个：auto + qwen-memory-compression-int8 + observation-compress-model
+1M 上下文   按 1M 声明（仅 main-auto 实测过 19 万 tokens）
 1000 万/天  一个号的计费 token；缓存免费、输入输出五折 ≈ 实际 2000 万–5000 万
 免 API key  QQ / 微信授权即用，登录态存在 ~/.config/magpie/plugin-auth.json
 ```
@@ -24,25 +24,19 @@
 
 ## 模型
 
-**DeepSeek / 混元 / 通义千问** —— Marvis 网关上就这几家；登录后跟随平台目录上下架。
+**2027-01-02 逐槽位实测（`/v1/messages`，41 个候选）只剩这 3 个槽位返回 200**，模型表已按此清理：
 
-| 发行商 | 代表模型 | 上下文 | 工具 | 识图 |
-|---|---|---|---|---|
-| 腾讯路由 | `auto` | 1M | ✓ | ✓ |
-| DeepSeek | `DeepSeek V4.1 Flash 1214` | 1M | ✓ | ✓ |
-| DeepSeek | `DeepSeek V4.1 Flash 1017` | 1M | ✓ | ✓ |
-| DeepSeek | `DeepSeek V4.1 Flash H20` | 1M | ✓ | ✓ |
-| DeepSeek | `DeepSeek V4 Flash` | 1M | ✓ | ✓ |
-| 混元 | `hy4` | 1M | ✓ | ✓ |
-| 混元 | `hy4-flash` | 1M | ✓ | ✓ |
-| 混元 | `HY-Vision-2.0-instruct` | 32k | ✗ | ✓ |
-| 通义千问 | `qwen3-vision` | 32k | ✓ | ✓ |
+| 模型 | 槽位 | 上下文 | 推理 | 工具 | 识图 | 实测备注 |
+|---|---|---|---|---|---|---|
+| `auto` | `main-auto` | 1M | ✓ | ✓ | ✓ | 多数 prompt 落 L2 `qwen-finetune-Dpo-router-1112`；少数（`ls看下` / `debug this stack trace` / 图片）落已下线的 L1 `deepseek-v4.1-flash-router`（500 `5104002`），插件自动换 `qwen-memory-compression-int8` 重发 |
+| `qwen-memory-compression-int8` | 同名 | 1M | ✗ | ✓ | ✓ | 最稳：纯文本回复、工具调用 3/3、识图可用、无 `reasoning_content` |
+| `observation-compress-model` | 同名 | 1M | ✓ | ✓ | ✓ | 带 `reasoning_content`、识图可用；工具调用偶发只回文本（不调工具） |
 
-三条要知道的：
+要知道的：
 
-- **`auto` 不保证给 DeepSeek** —— 服务端按难度路由，实测目前全落到 L2 的 Qwen 微调路由；要 DeepSeek 就选下面那条
-- **`DeepSeek V4.1 Flash 1017` / `DeepSeek V4 Flash` 只是显示名，不是上游 id** —— 发出去的 `model` 仍是槽位名 `deepseek-v4.1-flash-external` / `deepseek-v4-flash-volcengine`；路由里写哪个都能用。`DeepSeek V4.1 Flash 1214`（槽位 `deepseek-v4-flash-official`）与 `DeepSeek V4.1 Flash H20`（槽位 `deepseek-v4.1-flash-h20`，`deepseek-v4-pro-external` / `pro-official` 实测也落到它）是 2027-01-01 新增的可用槽位
-- **261017 旧名字条目已停用** —— `deepseek-v4-1-flash-261017`（及 `-antidowngrade` 等变体）不再归一续命：旧配置里会被清掉，请求它们直接本地 404；还挂着的客户端（如 Codex 里那条）重选一次 `DeepSeek V4.1 Flash 1017` 即可
+- **其余 38 个槽位已不可用** —— 要么 400 `4130001`（无效模型id：claude / gpt / glm / kimi / 旧显示名），要么 500 `5104002`（后端已下线：DeepSeek 全系、混元 Hy4 / hy4-flash、HY-Vision、qwen3-vision、hy3、deepseek-v3.2、grounder 等）
+- **旧模型名字仍可用** —— 旧槽位名 / 旧显示名 / 旧数字下标统一归一到 `auto`（`MODEL_ALIASES` 锁死旧 15 条顺序，旧路由不会错位）；`claude-*` / `gpt-5.4` / `kimi` 等 denylist 仍本地 404
+- **卡片上的旧条目会被清掉** —— 插件升级后模型列表只剩这 3 条；客户端（Codex / DSH / Pi）里还挂着旧名字的重新选一次模型即可
 
 > 全量目录以 `magpie plugin list` 为准；模型随平台上下架，这里只列当前实测在的。
 
@@ -89,7 +83,7 @@ magpie plugin list
 
 **微信登录用的是谁的 appid？** 官方客户端自带的公开值，已内置。要换设 `MARVIS_WX_APP_ID`。
 
-**为什么选 `DeepSeek V4.1 Flash 1017` 或 `hy4` 也能用？** 2027-01-01 20:10 起 `/v1/chat/completions` 对本地直连全量 4100406，且 `/v1/messages` 上除内部槽位外后端已下线（500 `5104002`）。插件会自动换还活着的内部槽位（`main-auto` / `qwen-memory-compression-int8` / `observation-compress-model`）重发，所以卡片上选哪个模型都能出结果，但实际模型已不是名字对应的那个；质量、上下文与配额上限未知。
+**为什么旧模型名（如 `DeepSeek V4.1 Flash 1017`、`hy4`）还能用？** 2027-01-02 实测它们对应的槽位后端已下线（500 `5104002`）或无效（400 `4130001`），名字统一归一到现存的 `auto`（内部再自动兜底到 `qwen-memory-compression-int8` / `observation-compress-model`）；实际模型已不是名字对应的那个，质量、上下文与配额上限未知。
 
 ## 参考源
 

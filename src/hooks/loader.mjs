@@ -61,7 +61,7 @@ const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
  * 主槽位吃不下时的第二落点：`deepseek-v4-pro-external`（卡片上的 `-antidowngrade`）。
  * 只换模型槽位重发一次，不改调用方给的其他任何参数。
  */
-const LARGE_CONTEXT_MODEL = "deepseek-v4-pro-external"
+const LARGE_CONTEXT_MODEL = "qwen-memory-compression-int8"
 
 /**
  * 2027-01-01 20:10+ 起上游 `/v1/chat/completions` 对本地直连一律 4100406（官方客户端 agent.run
