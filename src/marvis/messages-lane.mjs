@@ -205,3 +205,426 @@ export function isNativeContextOverflow(status, text, msgChars) {
   if (/3000101/.test(s) || /invalid parameter/i.test(s)) return msgChars >= 100_000
   return false
 }
+
+// ── 原生流式工具参数稳定器（0.3.25 新增） ────────────────────────────────
+//
+// 实测根因（2027-01-02 22:21–22:36 真机抓包）：
+//   qwen-memory-compression-int8 的非流式 tool_calls 完整可靠（6/6 合法且 required 齐全），
+//   但 /v1/messages 的流式工具输出器是服务端攒包后一次性喷出（非逐 token），且存在概率性丢块：
+//     · 只吐出 justification / sandbox_permissions，整个 input 与闭括号消失；
+//     · 只丢最后的 "}"（{"file_path": "..." 未闭合）；
+//     · 模型生成 551 output tokens 后 arguments 仍是空串，直接发 finish_reason:"tool_calls"（带 matched_stop:248046）。
+//   仅按 index 拼接上游分片无法找回从未到达的字节，因此：
+//     1. content / reasoning_content 实时透传，tool_calls 与 finish_reason 先聚合不外发半截；
+//     2. 流结束时校验 arguments 为合法 JSON 对象、包含工具 schema 全部 required 键、非 length 截断；
+//     3. 合格则一次性下发干净完整的 tool_calls（顺序 index 0..n）+ 单个 finish + 单个 usage + 单个 [DONE]；
+//     4. 不合格则调用调用方传入的 recover（内部以 stream:false 非流式重签 uskey 重问）补全参数再下发；
+//        全部补发仍失败则发标准 {"error":...} 帧 + [DONE]，绝不把损坏 JSON 交给客户端工具执行器。
+
+let fallbackIdSeq = 0
+function makeToolCallId() {
+  fallbackIdSeq += 1
+  return `call_${Date.now().toString(36)}${fallbackIdSeq.toString(36)}${Math.random().toString(16).slice(2, 8)}`
+}
+
+/** 从 OpenAI tools / 旧 functions 列表提取 工具名 -> required 参数键数组 映射 */
+export function buildToolRequiredMap(tools) {
+  const map = new Map()
+  if (!Array.isArray(tools)) return map
+  for (const t of tools) {
+    if (!t || typeof t !== "object") continue
+    const fn = t.function && typeof t.function === "object" ? t.function : t
+    const name = String(fn.name ?? t.name ?? "").trim()
+    if (!name) continue
+    const params = fn.parameters ?? t.parameters
+    const req = params && Array.isArray(params.required) ? params.required.filter((k) => typeof k === "string") : []
+    map.set(name, [...new Set(req)])
+  }
+  return map
+}
+
+/**
+ * 校验并归一化原生 tool_calls 数组（纯函数，不改动输入）。
+ * 通过时返回 { ok: true, calls }，每个 call 为 { id, type:"function", function:{ name, arguments: 紧凑合法JSON字符串 } }，已去重。
+ */
+export function validateNativeToolCalls(toolCalls, requiredMap) {
+  const reqMap = requiredMap instanceof Map ? requiredMap : new Map()
+  if (!Array.isArray(toolCalls)) return { ok: false, reason: "tool_calls is not an array", calls: [] }
+  const out = []
+  const seen = new Set()
+  for (let i = 0; i < toolCalls.length; i += 1) {
+    const tc = toolCalls[i]
+    if (!tc || typeof tc !== "object") return { ok: false, reason: `tool_calls[${i}] is not an object`, calls: [] }
+    const fn = tc.function && typeof tc.function === "object" ? tc.function : tc
+    const name = String(fn.name ?? tc.name ?? "").trim()
+    if (!name) return { ok: false, reason: `tool_calls[${i}] missing function name`, calls: [] }
+
+    const rawArgs = fn.arguments !== undefined ? fn.arguments : tc.arguments
+    let parsed
+    if (typeof rawArgs === "string") {
+      const t = rawArgs.trim()
+      if (!t) parsed = {}
+      else {
+        try {
+          parsed = JSON.parse(t)
+        } catch (err) {
+          return { ok: false, reason: `${name} arguments invalid JSON: ${err?.message ?? err}`, calls: [] }
+        }
+      }
+    } else if (rawArgs === undefined || rawArgs === null) {
+      parsed = {}
+    } else if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      parsed = rawArgs
+    } else {
+      return { ok: false, reason: `${name} arguments is not a JSON object`, calls: [] }
+    }
+
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: `${name} arguments JSON is not an object`, calls: [] }
+    }
+
+    // 少见 {"arguments": {...}} 套娃兜底（仅当工具自身的 required 里没有名为 arguments 的参数时）
+    for (let depth = 0; depth < 2; depth += 1) {
+      const req = reqMap.get(name) || []
+      if (
+        Object.keys(parsed).length === 1 &&
+        "arguments" in parsed &&
+        !req.includes("arguments") &&
+        parsed.arguments &&
+        typeof parsed.arguments === "object" &&
+        !Array.isArray(parsed.arguments)
+      ) {
+        parsed = parsed.arguments
+      } else break
+    }
+
+    const required = reqMap.get(name) || []
+    for (const k of required) {
+      if (!(k in parsed) || parsed[k] === undefined) {
+        return { ok: false, reason: `${name} missing required parameter "${k}"`, calls: [] }
+      }
+    }
+
+    const dedupeKey = `${name}\u0000${stableStringify(parsed)}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    out.push({
+      id: typeof tc.id === "string" && tc.id ? tc.id : makeToolCallId(),
+      type: "function",
+      function: { name, arguments: JSON.stringify(parsed) },
+    })
+  }
+  return { ok: true, reason: "", calls: out }
+}
+
+/**
+ * 原生通道流式稳定器：实时转发 content/reasoning，聚合校验 tool_calls，坏了经 options.recover 非流式补发。
+ * options: { model, requiredMap, recover: async ({attempt, currentSlot, reason}) => ({toolCalls, finishReason, usage, slot})|null, maxRecoveries }
+ */
+export function stabilizeNativeToolStream(response, options = {}) {
+  if (!response?.body) return response
+  const reader = response.body.getReader()
+  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+
+  const requiredMap = options.requiredMap instanceof Map ? options.requiredMap : new Map()
+  const maxRecoveries = Number.isFinite(options.maxRecoveries) ? Math.max(0, options.maxRecoveries) : 2
+  let activeModel = typeof options.model === "string" ? options.model : ""
+
+  let buf = ""
+  const entries = []
+  const entryByKey = new Map()
+  let collisionSeq = 0
+  let usageObj = null
+  let lastFinishReason = null
+  let chatId = ""
+  let createdSec = 0
+  let doneSeen = false
+  let finished = false
+  let closed = false
+  let pulling = false
+
+  const baseFields = (obj) => ({
+    id: obj.id || chatId || "chatcmpl-native",
+    object: "chat.completion.chunk",
+    created: typeof obj.created === "number" ? obj.created : createdSec || Math.floor(Date.now() / 1000),
+  })
+
+  const bufferToolCall = (tc) => {
+    if (!tc || typeof tc !== "object") return
+    const fn = tc.function && typeof tc.function === "object" ? tc.function : {}
+    let key = Number.isInteger(tc.index) ? String(tc.index) : "_default"
+    let entry = entryByKey.get(key)
+    // 防御上游把两个不同工具（不同 tool_call id）复用同一个 index：另开槽位避免拼接出四不像 JSON
+    if (entry && tc.id && entry.id && String(tc.id) !== entry.id) {
+      key = `${key}#${(collisionSeq += 1)}`
+      entry = entryByKey.get(key)
+    }
+    if (!entry) {
+      entry = { id: "", name: "", type: "function", parts: [], sortIndex: Number.isInteger(tc.index) ? tc.index : 1e9, seq: entries.length }
+      entryByKey.set(key, entry)
+      entries.push(entry)
+    }
+    if (tc.id && !entry.id) entry.id = String(tc.id)
+    if (tc.type) entry.type = String(tc.type)
+    // 兼容 name 按片段增量下发、或每帧重复全名两种实现
+    if (fn.name && fn.name !== entry.name) entry.name += String(fn.name)
+    if (typeof fn.arguments === "string" && fn.arguments) entry.parts.push(fn.arguments)
+  }
+
+  const handleObject = (obj, enqueueRaw) => {
+    if (!obj || typeof obj !== "object") return
+    if (obj.id && !chatId) chatId = String(obj.id)
+    if (typeof obj.created === "number" && !createdSec) createdSec = obj.created
+    if (obj.usage) usageObj = obj.usage
+
+    const choices = Array.isArray(obj.choices) ? obj.choices : []
+    for (const ch of choices) {
+      if (!ch || typeof ch !== "object") continue
+      const delta = ch.delta && typeof ch.delta === "object" ? ch.delta : {}
+      if (ch.finish_reason) lastFinishReason = String(ch.finish_reason)
+
+      const cleanDelta = { ...delta }
+      delete cleanDelta.tool_calls
+      if (Object.keys(cleanDelta).length > 0) {
+        enqueueRaw({
+          ...baseFields(obj),
+          model: activeModel,
+          choices: [{ index: ch.index ?? 0, delta: cleanDelta }],
+        })
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) bufferToolCall(tc)
+      }
+    }
+  }
+
+  const processBuffer = (flushAll, enqueueRaw) => {
+    while (true) {
+      let sepIdx = buf.indexOf("\n\n")
+      let sepLen = 2
+      const crlfIdx = buf.indexOf("\r\n\r\n")
+      if (sepIdx === -1 || (crlfIdx !== -1 && crlfIdx < sepIdx)) {
+        if (crlfIdx !== -1) {
+          sepIdx = crlfIdx
+          sepLen = 4
+        }
+      }
+      let block = ""
+      if (sepIdx !== -1) {
+        block = buf.slice(0, sepIdx)
+        buf = buf.slice(sepIdx + sepLen)
+      } else if (flushAll && buf.trim()) {
+        block = buf
+        buf = ""
+      } else {
+        return
+      }
+
+      const dataLines = []
+      for (const line of block.split(/\r?\n/)) {
+        if (!line || line.startsWith(":")) continue
+        if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""))
+      }
+      if (!dataLines.length) continue
+      const data = dataLines.join("\n")
+      if (data.trim() === "[DONE]") {
+        doneSeen = true
+        return
+      }
+      try {
+        handleObject(JSON.parse(data), enqueueRaw)
+      } catch {
+        // 忽略非 JSON 的残缺 data 行，绝不把无法解析的内容原样塞给客户端
+      }
+      if (doneSeen) return
+    }
+  }
+
+  const emitErrorAndClose = (controller, message) => {
+    const frame = { error: { message, type: "upstream_error", code: "invalid_tool_arguments" } }
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+    controller.close()
+    closed = true
+  }
+
+  const finalize = async (controller) => {
+    if (finished) return
+    finished = true
+
+    const orderedEntries = [...entries].sort((a, b) => (a.sortIndex - b.sortIndex) || (a.seq - b.seq))
+    let rawCalls = orderedEntries
+      .filter((e) => e.name || e.parts.length > 0)
+      .map((e) => ({
+        id: e.id || makeToolCallId(),
+        type: e.type || "function",
+        function: { name: e.name, arguments: e.parts.join("") },
+      }))
+
+    let validation = validateNativeToolCalls(rawCalls, requiredMap)
+    let finishReasonToEmit = lastFinishReason || (rawCalls.length > 0 ? "tool_calls" : "stop")
+    let usageToEmit = usageObj
+
+    const needsRecovery = rawCalls.length > 0 && (!validation.ok || lastFinishReason === "length")
+    if (needsRecovery) {
+      let reason = lastFinishReason === "length" ? "finish_reason=length" : validation.reason
+      let recovered = false
+      for (let attempt = 1; attempt <= maxRecoveries; attempt += 1) {
+        if (typeof options.recover !== "function") break
+        let rec = null
+        try {
+          rec = await options.recover({ attempt, currentSlot: activeModel, reason })
+        } catch {
+          rec = null
+        }
+        if (!rec || !Array.isArray(rec.toolCalls)) {
+          reason = "non-stream recovery request failed"
+          continue
+        }
+        const rv = validateNativeToolCalls(rec.toolCalls, requiredMap)
+        if (rv.ok && rv.calls.length > 0 && rec.finishReason !== "length") {
+          validation = rv
+          rawCalls = rv.calls
+          if (typeof rec.slot === "string" && rec.slot) activeModel = rec.slot
+          finishReasonToEmit = rec.finishReason || "tool_calls"
+          if (rec.usage) usageToEmit = rec.usage
+          recovered = true
+          break
+        }
+        reason = rv.reason || `recovery finish_reason=${rec.finishReason || "empty"}`
+      }
+      if (!recovered) {
+        emitErrorAndClose(
+          controller,
+          "上游原生流式工具参数丢失/不完整，插件非流式补发仍未成功（未下发损坏参数，非密钥失效，请重试一次）。",
+        )
+        return
+      }
+    }
+
+    const emitObj = (obj) => {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    const cid = chatId || "chatcmpl-native"
+
+    if (rawCalls.length > 0) {
+      const calls = validation.ok ? validation.calls : rawCalls
+      for (let i = 0; i < calls.length; i += 1) {
+        const c = calls[i]
+        emitObj({
+          id: cid,
+          object: "chat.completion.chunk",
+          created: createdSec || nowSec,
+          model: activeModel,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: i,
+                    id: c.id || makeToolCallId(),
+                    type: "function",
+                    function: { name: c.function.name, arguments: c.function.arguments },
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      }
+    }
+
+    emitObj({
+      id: cid,
+      object: "chat.completion.chunk",
+      created: createdSec || nowSec,
+      model: activeModel,
+      choices: [{ index: 0, delta: {}, finish_reason: finishReasonToEmit }],
+    })
+    if (usageToEmit) {
+      emitObj({
+        id: cid,
+        object: "chat.completion.chunk",
+        created: createdSec || nowSec,
+        model: activeModel,
+        choices: [],
+        usage: usageToEmit,
+      })
+    }
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+    controller.close()
+    closed = true
+  }
+
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (closed || finished || pulling) return
+      pulling = true
+      let enqueued = 0
+      const enqueueRaw = (obj) => {
+        if (closed) return
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
+        enqueued += 1
+      }
+      try {
+        while (!finished) {
+          const { done, value } = await reader.read()
+          if (done) {
+            if (!doneSeen) {
+              const tailDec = decoder.decode()
+              if (tailDec) buf += tailDec
+              processBuffer(true, enqueueRaw)
+            }
+            await finalize(controller)
+            try {
+              await reader.cancel()
+            } catch {
+              /* 已结束 */
+            }
+            break
+          }
+          if (value && value.byteLength) {
+            buf += decoder.decode(value, { stream: true })
+            processBuffer(false, enqueueRaw)
+          }
+          if (doneSeen) {
+            await finalize(controller)
+            try {
+              await reader.cancel()
+            } catch {
+              /* 已取消 */
+            }
+            break
+          }
+          // 每轮 pull 向消费者交付至少一批新内容后即让出，尊重下游背压
+          if (enqueued > 0) break
+        }
+      } catch (err) {
+        if (!closed) {
+          emitErrorAndClose(controller, `上游原生流读取异常：${err?.message ?? err}`)
+        }
+      } finally {
+        pulling = false
+      }
+    },
+    async cancel() {
+      finished = true
+      closed = true
+      try {
+        await reader.cancel()
+      } catch {
+        /* 忽略 */
+      }
+    },
+  })
+
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  headers.set("content-type", "text/event-stream; charset=utf-8")
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers })
+}

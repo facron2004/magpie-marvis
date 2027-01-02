@@ -16,7 +16,7 @@
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
 - **可读模型名** —— 模型列表直接用可读模型名（如 `Hy 4.1 Flash`、`Deepseek V4.1 Flash 1214`），不带 `marvis-` 前缀；上游槽位照旧按真实 id 路由
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
-- **工具调用 + 识图** —— 自适应双通道：`/v1/chat/completions` 开放时走官方模板文本桥接（保留你选的原生 DeepSeek / 混元槽位与长上下文）；该入口被上游收紧封禁（`4100406`）时，**同一请求内自动切到 `/v1/messages` 原生 `tools` 内部槽通道**（不折文本工具目录、原生 `tool_calls`、原生识图、带缓存，流式亚秒级返回），通道恢复后自动切回。文本桥接侧兼容 `<tool_call>`/`<toolcall>`、`<parameter>`、DSML 多 `<invoke>` 拆分、裸 `<invoke>`、`[Tool Call: …]`、严格裸参数 JSON，并自动拆 `arguments` 套娃、清洗历史坏参数
+- **工具调用 + 识图** —— 自适应双通道：`/v1/chat/completions` 开放时走官方模板文本桥接（保留你选的原生 DeepSeek / 混元槽位与长上下文）；该入口被上游收紧封禁（`4100406`）时，**同一请求内自动切到 `/v1/messages` 原生 `tools` 内部槽通道**（不折文本工具目录、原生 `tool_calls`、原生识图、带缓存），通道恢复后自动切回。原生流式内置工具参数稳定器：上游 `/v1/messages` 流式偶有参数分片丢块（`apply_patch` 缺 `input`、少闭括号等），插件对 `tool_calls` 聚合校验 `JSON` 与 `required` 字段（正文 `content` 仍实时流式），不完整时自动转非流式透明补发完整参数再下发，绝不给客户端半截 JSON。文本桥接侧兼容 `<tool_call>`/`<toolcall>`、`<parameter>`、DSML 多 `<invoke>` 拆分、裸 `<invoke>`、`[Tool Call: …]`、严格裸参数 JSON，并自动拆 `arguments` 套娃、清洗历史坏参数
 - **反代稳定性（双通道互切 + 原生槽次备 + 上下文溢出压缩）** —— 原生内部槽优先 `qwen-memory-compression-int8`（~256k 上下文、无思考空耗、支持识图与缓存），故障自动换 `observation-compress-model`；严格归一上游参数雷区（合并多条 `system`/`developer`、剔 `developer`、`required` 转 `auto` 防重复调用死循环、出口原生重复 `tool_calls` 去重）；文本桥接保留空回复/过早截断/坏工具块/`should_compress` 重问与正文示例零宽保护；`ECONNRESET` 自动换新 uskey 快重试 1 次；会话超出当前通道窗口时回标准 `context_length_exceeded` 让 DSH 自动压缩上下文（不冷却账号），两通道同时被上游拒时回明确说明的 `upstream_policy`（非密钥失效、不冷却账号、路由组可切换）
 - **system 提示词可用** —— 调用方的 system / developer 文本原样保留并折进首条 user 的 `[System Instructions]` 块（`system` 字段本身留给上游白名单要求的官方 `read_file` 模板原文）
 - **额度条准确** —— 读 `/v3/marvis_get_wallet` 的四个字段，空号就显示空

@@ -21,7 +21,9 @@ import {
   NATIVE_MESSAGES_SLOTS,
   prepareNativeMessagesBody,
   normalizeNativeCompletionObject,
-  ensureSseDoneStream,
+  buildToolRequiredMap,
+  validateNativeToolCalls,
+  stabilizeNativeToolStream,
   messagesCharCount,
   isNativeContextOverflow,
 } from "../marvis/messages-lane.mjs"
@@ -852,9 +854,51 @@ export function loaderHook(input, options = {}) {
           return r
         }
 
-        const wrapNativeOk = async (okRes, slotModel) => {
+        const recoverNativeNonStream = async (clean, initialSlot, nativeTargetUrl, attempt) => {
+          // 第 1 次补发用原槽非流式（qwen-memory 非流式实测 100% 完整）；第 2 次换另一内部槽非流式
+          const planSlot =
+            attempt <= 1
+              ? initialSlot
+              : NATIVE_MESSAGES_SLOTS.find((s) => s !== initialSlot) || initialSlot
+          const baseBody = prepareNativeMessagesBody({ ...clean, stream: false }, planSlot)
+          delete baseBody.stream_options
+          const mt = Number(baseBody.max_tokens ?? baseBody.max_completion_tokens ?? 0) || 0
+          if (mt < 8192) {
+            if (baseBody.max_completion_tokens !== undefined && baseBody.max_tokens === undefined) {
+              baseBody.max_completion_tokens = 8192
+            } else {
+              baseBody.max_tokens = 8192
+            }
+          }
+          const payloadStr = JSON.stringify(baseBody)
+          const res = await callUpstream(payloadStr, nativeTargetUrl)
+          if (!res || !res.ok) return null
+          const txt = await res.text()
+          const obj = JSON.parse(txt)
+          const norm = normalizeNativeCompletionObject(obj, planSlot)
+          const ch = Array.isArray(norm.choices) ? norm.choices[0] : null
+          if (!ch || !ch.message || typeof ch.message !== "object") return null
+          return {
+            slot: planSlot,
+            toolCalls: Array.isArray(ch.message.tool_calls) ? ch.message.tool_calls : [],
+            finishReason: ch.finish_reason,
+            usage: norm.usage,
+          }
+        }
+
+        const wrapNativeOk = async (okRes, slotModel, requiredMap, recover) => {
           const norm = normalizeStreaming(okRes)
-          if (wantsStream) return tagSentModel(ensureSseDoneStream(norm, slotModel), slotModel)
+          if (wantsStream) {
+            return tagSentModel(
+              stabilizeNativeToolStream(norm, {
+                model: slotModel,
+                requiredMap,
+                recover,
+                maxRecoveries: 2,
+              }),
+              slotModel,
+            )
+          }
           let raw = ""
           try {
             raw = await norm.text()
@@ -862,9 +906,36 @@ export function loaderHook(input, options = {}) {
             return tagSentModel(norm, slotModel)
           }
           try {
-            const obj = JSON.parse(raw)
+            let obj = normalizeNativeCompletionObject(JSON.parse(raw), slotModel)
+            // 非流式同样兜底：若 tool_calls JSON 非法/缺 required/length 截断，用非流式自动补问替换后再返回
+            const findInvalidChoice = (o) => {
+              const list = Array.isArray(o?.choices) ? o.choices : []
+              for (const ch of list) {
+                const tcs = ch?.message?.tool_calls
+                if (Array.isArray(tcs) && tcs.length > 0) {
+                  const v = validateNativeToolCalls(tcs, requiredMap)
+                  if (!v.ok || ch.finish_reason === "length") return ch
+                }
+              }
+              return null
+            }
+            const badChoice = findInvalidChoice(obj)
+            if (badChoice && recover) {
+              for (let attempt = 1; attempt <= 2; attempt += 1) {
+                const rec = await recover({ attempt, currentSlot: slotModel, reason: "non-stream invalid tool_calls" })
+                if (!rec || !Array.isArray(rec.toolCalls)) continue
+                const rv = validateNativeToolCalls(rec.toolCalls, requiredMap)
+                if (rv.ok && rv.calls.length > 0 && rec.finishReason !== "length") {
+                  badChoice.message = { ...badChoice.message, tool_calls: rv.calls, content: badChoice.message.content ?? null }
+                  badChoice.finish_reason = rec.finishReason || "tool_calls"
+                  obj = { ...obj, model: rec.slot || obj.model, choices: [...obj.choices] }
+                  if (rec.usage) obj.usage = rec.usage
+                  break
+                }
+              }
+            }
             return tagSentModel(
-              new Response(JSON.stringify(normalizeNativeCompletionObject(obj, slotModel || requestedModel)), {
+              new Response(JSON.stringify(obj), {
                 status: 200,
                 headers: { "content-type": "application/json; charset=utf-8" },
               }),
@@ -881,9 +952,17 @@ export function loaderHook(input, options = {}) {
         /** 依次尝试原生内部槽 qwen-memory-compression-int8 → observation-compress-model */
         const runNativeLane = async (clean, nativeTargetUrl) => {
           let last = { status: 503, text: "native lane unreachable", chars: 0 }
+          const requiredMap = buildToolRequiredMap(clean?.tools || clean?.functions)
           for (const slot of NATIVE_MESSAGES_SLOTS) {
             const payloadObj = prepareNativeMessagesBody(clean, slot)
             const payloadStr = JSON.stringify(payloadObj)
+            const recover = async ({ attempt }) => {
+              try {
+                return await recoverNativeNonStream(clean, slot, nativeTargetUrl, attempt)
+              } catch {
+                return null
+              }
+            }
             last = { status: 503, text: last.text, chars: messagesCharCount(payloadObj.messages) }
             let res = null
             try {
@@ -895,7 +974,7 @@ export function loaderHook(input, options = {}) {
               last = { status: 503, text: `network: ${err?.message ?? err}`, chars: last.chars }
               continue
             }
-            if (res.ok) return { kind: "done", response: await wrapNativeOk(res, slot) }
+            if (res.ok) return { kind: "done", response: await wrapNativeOk(res, slot, requiredMap, recover) }
             let t = ""
             try {
               t = await res.clone().text()
