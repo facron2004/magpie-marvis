@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.25 — 2027-01-02
+
+**修（`apply_patch` 等工具报 `Expected ',' or '}' after property value in JSON` / 参数只有 `justification`+`sandbox_permissions` 缺 `input`：根治上游 `/v1/messages` 原生流式工具参数丢块）**
+
+- **根因取证（真实 DSH 会话日志 + 上游/网关原始 SSE 字节抓包，非臆测）**：DSH 报错的 `INVALID_TOOL_ARGUMENTS` 并非客户端拼接问题，也不是 `max_tokens` 不足（失败响应 `finish_reason` 全是 `tool_calls`）。`/v1/messages` 主力槽 `qwen-memory-compression-int8` 的**非流式 `tool_calls` 完全可靠**（本机实测 6/6 JSON 合法、`input` 最长 12,858 字符完整、`required` 齐全），但其**流式 `tool_calls` 输出器不是逐 token 流式**，而是服务端攒包后按字段一次性喷出（长 `input` 一整段 1600~8000 字符才发），且**存在概率性丢块**：①只喷 `justification`、`sandbox_permissions` 两段，`input` 与闭括号整段消失；②只丢最后的 `"}`"（如 `read` 的 `{"file_path": "...tsx"` 未闭合）；③模型已生成 551 个 completion tokens 后，流里只有 `arguments:""` 起始帧直接跳 `finish_reason:"tool_calls"`（带底层 `matched_stop: 248046`），参数一个字节都没发。由于丢掉的字节从未离开上游，客户端侧无论怎么拼分片都救不回来，DSH 因此连续 5 次 `INVALID_TOOL_ARGUMENTS` 重试全败。
+- **原生流式稳定器（`src/marvis/messages-lane.mjs` 新增 `stabilizeNativeToolStream`）**：原生 `/v1/messages` 流式响应在插件内改为「`content`/`reasoning_content` **实时逐帧下发不阻塞** + `tool_calls` 分片聚合攒住不外发 + `finish_reason` 暂存」。流结束（含收到 `[DONE]` 上游不关闭连接的挂起场景，立即收尾并取消上游 reader）统一校验每个工具调用：`JSON.parse` 必须是对象、包含该工具 schema 声明的全部 `required` 键（通过 `buildToolRequiredMap` 提取，如 `apply_patch` 必须有 `input`）、非 `length` 截断、按参数语义去重；合格才一次性下发干净紧凑的 `tool_calls`（顺序 `index` 0..n、保留 `id`、防止不同 `id` 复用同一 `index` 串参）+ 恰好 1 次 `finish_reason` + 恰好 1 份 `usage` + 恰好 1 个 `[DONE]`，`model` 仍标实际出力槽名供 Magpie 用量页 `served` 如实展示。
+- **非流式透明补发自愈**：当流式参数 JSON 非法、为空、缺 `required` 字段或 `length` 截断时，插件在同一 SSE 流内自动调用非流式（`stream:false`、每次重新签 uskey、`max_tokens` 下限抬至 8192 防长补丁截断、不带 `stream_options`）重问最多 2 次（第 1 次用原槽，第 2 次自动换 `observation-compress-model` 次槽），拿到完整合法的 `tool_calls` 后再下发给 DSH——全程无需用户重发，也不会进入 DSH 的 5 连败重试。若补发仍全失败，下发标准 SSE `{"error":{...,"code":"invalid_tool_arguments"}}` + `[DONE]`，绝不把半截 JSON 喂给客户端工具执行器。
+- **非流式原生响应同样兜底**：`loader.mjs` `wrapNativeOk` 对非流式返回的 `tool_calls` 做同一套 `validateNativeToolCalls` 校验，若坏则自动非流式补问替换（最多 2 次）后再回 `200` JSON。
+- **测试与真机实测**：新增 `tests/native-tool-arg-guard.test.mjs` 10 项回归（上游空 `arguments`+`matched_stop` 原样帧恢复、只丢 `"}`"` 恢复、缺 `required` 恢复、二次补发换槽、`[DONE]` 后上游挂起立即收尾并取消 reader、补发全败只发标准 error 帧绝不下发半截 `tool_calls`、健康乱序多工具不补发且 `content` 实时不等 EOF、loader 原生流式/非流式集成）；全量 **338 项测试（334 过、4 skip、0 失败）**，`check.mjs` 42/42。真实上游完整 `loaderHook` 强制 `apply_patch` 流式连跑 8 轮：第 1、2 轮真实触发上游流式丢参并被插件**自动非流式补发救活**（`input` 长 1232 / 3699 字符完整送达），其余 6 轮上游健康 **0 次额外补发**直接通过——客户端可见 **8/8（100%）合法完整 `apply_patch`**。
+
 ## 0.3.24 — 2027-01-02
 
 **修（原生通道响应 `model` 如实标为实际内部槽名，Magpie 用量页 `served` 不再显示 `"default"`；清理源码中的字面 NUL 字节让文件保持纯文本 diff）**
