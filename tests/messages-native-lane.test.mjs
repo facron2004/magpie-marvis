@@ -169,6 +169,21 @@ test("ensureSseDoneStream：分片立即转发不缓冲；缺 [DONE] 补一次�
   assert.equal((present.match(/data: \[DONE\]/g) || []).length, 1, "已有 [DONE] 不得重复追加")
 })
 
+test("ensureSseDoneStream 传入 modelOverride 时把跨分片切开的 model:\"default\" 改写为真实槽位名", async () => {
+  const enc = new TextEncoder()
+  const full = 'data: {"model":"default","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+  const r = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode(full.slice(0, 15)))
+      c.enqueue(enc.encode(full.slice(15)))
+      c.close()
+    },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await ensureSseDoneStream(r, "qwen-memory-compression-int8").text()
+  assert.ok(out.includes('"model":"qwen-memory-compression-int8"'), `model 已改写：${out}`)
+  assert.equal(out.includes('"model":"default"'), false)
+})
+
 // ── 3. loader 双通道自适应路由 ──────────────────────────────────────────
 
 test("通道 A 回 4100406 → 同请求无缝切 /v1/messages 原生通道 200：原生 tools 保留、去重、model 回填、caller system 不塞模板", async () => {
@@ -194,7 +209,7 @@ test("通道 A 回 4100406 → 同请求无缝切 /v1/messages 原生通道 200�
     assert.equal(body.choices[0].message.tool_calls.length, 1, "原生重复 tool_calls 已去重为 1 个")
     assert.equal(body.choices[0].message.tool_calls[0].function.name, "pwsh")
     assert.equal(body.choices[0].message.content, null)
-    assert.equal(body.model, "deepseek-v4-flash-official")
+    assert.equal(body.model, "qwen-memory-compression-int8", "body model 如实填实际出力内部槽（Magpie Served 与用量页据此显示真实槽位）")
     assert.equal(body.code, undefined)
 
     assert.equal(s.calls.length, 2, "1 次通道 A + 1 次通道 B 主力槽")

@@ -854,7 +854,7 @@ export function loaderHook(input, options = {}) {
 
         const wrapNativeOk = async (okRes, slotModel) => {
           const norm = normalizeStreaming(okRes)
-          if (wantsStream) return tagSentModel(ensureSseDoneStream(norm), slotModel)
+          if (wantsStream) return tagSentModel(ensureSseDoneStream(norm, slotModel), slotModel)
           let raw = ""
           try {
             raw = await norm.text()
@@ -864,7 +864,7 @@ export function loaderHook(input, options = {}) {
           try {
             const obj = JSON.parse(raw)
             return tagSentModel(
-              new Response(JSON.stringify(normalizeNativeCompletionObject(obj, requestedModel || cleanJson?.model)), {
+              new Response(JSON.stringify(normalizeNativeCompletionObject(obj, slotModel || requestedModel)), {
                 status: 200,
                 headers: { "content-type": "application/json; charset=utf-8" },
               }),
