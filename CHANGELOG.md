@@ -3,6 +3,19 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.19 — 2027-01-02
+
+**修（工具参数 `arguments` 套娃、DSML 多调用坍缩/参数串台、`[Tool Call: …]` 文本直传、坏工具块泄漏、4100406 限流误报与 ECONNRESET 稳定性）**
+
+- `src/marvis/tool-bridge.mjs` 修复 DSML `<calls>` 内多个 `<invoke>` 坍缩成 1 个调用、后续工具参数全部塞进第一个工具名的严重 bug：现在逐个 `<invoke>` 独立解析参数并按原顺序输出；同时支持 `<tool_call>` 内嵌套多 `<invoke>`、非 DSML 裸 `<invoke name="…">`、以及模型仿照 `[Tool Result: …]` 写出来的 `[Tool Call: 工具名]\n{…}`（含 ```` ```json ```` 围栏）——0.3.18 实测仍会漏出的正文 `[Tool Call: edit]` 不再直传给用户
+- `arguments` 套娃参数自动解包：模型把参数包成 `<parameter name="arguments" string="false">{"command":…}</parameter>` 或 `{"arguments":{"command":…}}` / 二次字符串化时循环拆平（最多 5 层；工具 schema 本身声明了 `arguments` 参数时不拆），文本解析出的调用与上游原生 `delta.tool_calls` 统一过这层归一；白名单内工具名保守归一（`functions.pwsh` 前缀、`Pwsh` 大小写偏差，白名单 fail-closed 不变）；宽松 JSON 兼容 Windows 路径未转义反斜杠（`\P`、`\U` 等）与尾逗号
+- 切断「套娃历史自我污染」：`withOfficialBridge` 摊平历史 `assistant.tool_calls` 时同样清洗 `arguments` 套娃——旧会话里已落盘的坏 `{"arguments":…}` 参数不会再原样写回 `<tool_call>` 示例去教坏模型后续输出；`loader` 把完整 `tools` schema 传给响应桥接（`options.tools`），参数类型转换与解包保护都按真实 schema 执行
+- 原生 `tool_calls` 与文本解析出的调用合并去重（签名按解包、归一后的参数计算），原生调用按各自 `index` 聚合发完整单帧，不再把上游碎片原样转给客户端导致重复或索引错位
+- 未解析工具块兜底与重问：`unwrapBridgedResponse` 新增 `cleanMalformedToolText`（`loader` 已开启）与 `malformedToolRetries`（默认 1 次）；桥接响应里残留解析不出的结构化 `<tool_call>` / invoke 块时先自动换 uskey 重问，仍失败则剥掉原始标记并在无其他内容时给一句可读提示，绝不把 `<tool_call>{…` 原文吐给用户或触发空回复连锁报错（`extractBridgedToolCalls` 与未开该选项的调用方保持原 fail-closed 契约）；重问流中途网络断开按可重试截断处理，不再拿半截内容按 `stop` 收尾
+- `src/hooks/loader.mjs` 区分 `4100406` 与真 `permission_error`：桥接形状已满足（`system="Hello"`、无 `tools`）仍回 `4100406 非法请求` 时（实测账号级分钟级限流窗口，连 `"hi"` 也回它，且与官方前缀无关），先按 `[1500, 4000]ms` 每次重签 uskey 退避重试 2 次（重试中若恢复 2xx 或转为 401/4100404/3000100 等按对应分支正常处理）；仍受限回标准 **429 `rate_limit_exceeded`**（`type: "rate_limit_error"` + `Retry-After: 20`），不再误报 `403 content_filtered` 让客户端当成内容审查直接失败（真正的 `permission_error` 仍回原 403 `content_filtered`）
+- `src/hooks/loader.mjs` 建连阶段网络抖动自动重试：`ECONNRESET` / socket 连接被关闭 / `fetch failed` 等尚未收到响应字节的错误按 `[400, 1200]ms` 每次重签 uskey 重试最多 2 次，仍失败才回 `503 upstream_unreachable`（支持通过 `loaderHook` 的 `options.networkRetryDelaysMs` / `options.rateLimitRetryDelaysMs` / `options.sleep` 覆盖以便测试）
+- 测试：新增 `tests/tool-bridge-stability.test.mjs`（19 项，夹具来自真实上游录制与 DSH 会话原文）；离线回放 9 份真实上游录制 SSE，共还原 18 个工具调用（原先坍缩丢失的调用全部找回），`arguments` 套娃 0、正文工具标记泄漏 0、`finish_reason` 全部正确；全量 309 项（305 过、4 skip、0 失败）
+
 ## 0.3.18 — 2027-01-02
 
 **修（工具调用原始文本泄漏、空回复/截断重问、设备风控误伤、恢复自定义上游）**

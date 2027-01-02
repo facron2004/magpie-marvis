@@ -181,7 +181,7 @@ function parseToolCallInner(inner, allowedToolNames) {
   }
 }
 
-function flattenToolHistoryMessages(messages) {
+function flattenToolHistoryMessages(messages, schemaMap) {
   const callNames = new Map()
   let changed = false
   const out = []
@@ -195,7 +195,8 @@ function flattenToolHistoryMessages(messages) {
           const fn = tc?.function && typeof tc.function === "object" ? tc.function : tc
           const name = typeof fn?.name === "string" ? fn.name.trim() : ""
           if (!name) continue
-          const args = parseJsonObjectSafe(fn.arguments)
+          const normalizedArgs = normalizeHistoryToolArgs(name, fn.arguments, schemaMap)
+          const args = normalizedArgs !== undefined ? normalizedArgs : parseJsonObjectSafe(fn.arguments)
           if (typeof tc?.id === "string" && tc.id) callNames.set(tc.id, name)
           blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
         }
@@ -203,7 +204,8 @@ function flattenToolHistoryMessages(messages) {
       if (raw.function_call && typeof raw.function_call === "object") {
         const name = typeof raw.function_call.name === "string" ? raw.function_call.name.trim() : ""
         if (name) {
-          const args = parseJsonObjectSafe(raw.function_call.arguments)
+          const normalizedArgs = normalizeHistoryToolArgs(name, raw.function_call.arguments, schemaMap)
+          const args = normalizedArgs !== undefined ? normalizedArgs : parseJsonObjectSafe(raw.function_call.arguments)
           blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
         }
       }
@@ -252,7 +254,7 @@ function buildToolCatalogBlock(defs, toolChoice) {
  *
  * @param {any} json
  * @param {{ endpointPath?: string, officialPrefix?: string, preserveSystemRole?: boolean }} [options]
- * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string> }}
+ * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string>, bridgeToolDefs?: any[] }}
  */
 export function withOfficialBridge(json, options = {}) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
@@ -373,7 +375,7 @@ export function withOfficialBridge(json, options = {}) {
       )
     let processedMsgs = nextMsgs
     if (bridgedTools || hasToolHistory) {
-      const flatRes = flattenToolHistoryMessages(nextMsgs)
+    const flatRes = flattenToolHistoryMessages(nextMsgs, bridgeToolSchemaMap(defs))
       processedMsgs = flatRes.messages
       if (flatRes.changed) changed = true
     }
@@ -460,7 +462,7 @@ export function withOfficialBridge(json, options = {}) {
   if (!changed) {
     return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
   }
-  return { json: out, changed: true, bridgedTools, allowedToolNames }
+  return { json: out, changed: true, bridgedTools, allowedToolNames, bridgeToolDefs: allowToolBridging ? defs : [] }
 }
 
 function stripNativeWrapperNoise(text) {
@@ -1171,20 +1173,33 @@ function isPrematureLengthStop(usage, maxTokens) {
 
 // ── 宽松 JSON / 参数解析（兼容模型漏出的非标准工具调用文本）─────────────
 
-/** 宽松 JSON：转义字符串字面量里的裸换行 / 制表符 */
+/**
+ * 宽松 JSON：先严格 JSON.parse，失败后修复字符串字面量里的裸换行 / 制表符、
+ * Windows 路径里未转义的反斜杠（\P、\U 等非法 JSON 转义）以及对象/数组尾逗号。
+ */
 function bridgeParseJsonLoose(text) {
+  const src = String(text)
   try {
-    return JSON.parse(text)
+    return JSON.parse(src)
   } catch {
     /* 继续修 */
   }
   let out = ""
   let inString = false
   let escaped = false
-  for (const ch of String(text)) {
+  for (let idx = 0; idx < src.length; idx += 1) {
+    const ch = src[idx]
     if (inString) {
       if (escaped) {
-        out += ch === "\n" ? "n" : ch === "\r" ? "r" : ch === "\t" ? "t" : ch
+        if (ch === "u" && !/^[0-9a-fA-F]{4}/.test(src.slice(idx + 1, idx + 5))) {
+          // 非法 \uXXXX：当字面反斜杠 + u 处理，不把后续内容吞坏
+          out = out.slice(0, -1) + "\\\\u"
+        } else if (ch === '"' || ch === "\\" || ch === "/" || ch === "b" || ch === "f" || ch === "n" || ch === "r" || ch === "t" || ch === "u") {
+          out += ch
+        } else {
+          // 非法转义（如 \P、\U）：保留字面反斜杠
+          out = out.slice(0, -1) + "\\\\" + ch
+        }
         escaped = false
       } else if (ch === "\\") {
         out += ch
@@ -1203,6 +1218,11 @@ function bridgeParseJsonLoose(text) {
       }
     } else {
       if (ch === '"') inString = true
+      if (ch === ",") {
+        let j = idx + 1
+        while (j < src.length && /\s/.test(src[j])) j += 1
+        if (src[j] === "}" || src[j] === "]") continue
+      }
       out += ch
     }
   }
@@ -1267,33 +1287,150 @@ function bridgeArgsString(args) {
  * @param {string} attrName <tool_call name="…"> 上的名字
  * @returns {{ name: string, arguments: string }[]}
  */
-function bridgeCallsFromJsonValue(obj, attrName) {
+/** 把 rawArgs（对象 / JSON 字符串 / 二次字符串化字符串）解析成普通对象，失败返回 undefined */
+function bridgeParseArgsToObject(rawArgs) {
+  let cur = rawArgs
+  for (let i = 0; i < 6; i += 1) {
+    if (typeof cur === "string") {
+      const t = cur.trim()
+      if (!t) return {}
+      try {
+        cur = bridgeParseJsonLoose(t)
+      } catch {
+        return undefined
+      }
+      continue
+    }
+    if (cur && typeof cur === "object" && !Array.isArray(cur)) return cur
+    return undefined
+  }
+  return undefined
+}
+
+/**
+ * 解开模型多套的一层 arguments / parameters / input / args 包装（支持循环套娃）。
+ * 若工具 schema 本身声明了该属性名（如分发工具的 arguments 参数）则绝不拆它。
+ */
+function bridgeUnwrapArgsObject(obj, schemaProps) {
+  let cur = obj
+  const wrapperKeys = ["arguments", "parameters", "input", "args"]
+  for (let depth = 0; depth < 5; depth += 1) {
+    const keys = Object.keys(cur)
+    let next = null
+    for (const key of wrapperKeys) {
+      if (!(key in cur) || cur[key] === undefined) continue
+      if (schemaProps && Object.prototype.hasOwnProperty.call(schemaProps, key)) continue
+      const inner = bridgeParseArgsToObject(cur[key])
+      if (!inner) continue
+      if (keys.length === 1) {
+        next = inner
+        break
+      }
+      if (key === "arguments" && schemaProps) {
+        const innerHits = Object.keys(inner).filter((k) => k in schemaProps).length
+        const outerHits = keys.filter((k) => k in schemaProps).length
+        if (outerHits === 0 && innerHits > 0) {
+          next = inner
+          break
+        }
+      }
+    }
+    if (!next) break
+    cur = next
+  }
+  return cur
+}
+
+/** 在白名单内做保守归一：精确名 → 去 functions. 前缀 → 唯一大小写不敏感匹配；不在白名单返回空串 */
+function bridgeCanonicalToolName(rawName, allowedToolNames) {
+  if (typeof rawName !== "string") return ""
+  let name = rawName.trim()
+  if (!name) return ""
+  if (allowedToolNames instanceof Set) {
+    if (allowedToolNames.has(name)) return name
+    const stripped = name.replace(/^functions?[.:]/i, "").trim()
+    if (stripped && allowedToolNames.has(stripped)) return stripped
+    const lower = name.toLowerCase()
+    const ciMatches = [...allowedToolNames].filter((n) => typeof n === "string" && n.toLowerCase() === lower)
+    if (ciMatches.length === 1) return ciMatches[0]
+    if (stripped) {
+      const sLower = stripped.toLowerCase()
+      const sCi = [...allowedToolNames].filter((n) => typeof n === "string" && n.toLowerCase() === sLower)
+      if (sCi.length === 1) return sCi[0]
+    }
+  }
+  return ""
+}
+
+/** 归一一个工具调用的 arguments（解字符串 / 解套娃 / 校验为对象）；不合法返回 undefined */
+function normalizeCallArgsString(rawArgs, schemaProps) {
+  const parsed = bridgeParseArgsToObject(rawArgs)
+  if (!parsed) return undefined
+  const unwrapped = bridgeUnwrapArgsObject(parsed, schemaProps)
+  try {
+    return JSON.stringify(unwrapped ?? {})
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeHistoryToolArgs(name, rawArgs, schemaMap) {
+  const schemaProps = schemaMap instanceof Map ? schemaMap.get(name) : undefined
+  const str = normalizeCallArgsString(rawArgs, schemaProps)
+  if (str === undefined) return undefined
+  try {
+    return JSON.parse(str)
+  } catch {
+    return undefined
+  }
+}
+
+function bridgeCallsFromJsonValue(obj, attrName, schemaMap, schemaProps) {
   if (!obj || typeof obj !== "object") return []
   if (Array.isArray(obj)) {
     const looksLikeCallList = obj.some((item) => item && typeof item === "object" && (item.name !== undefined || item.function !== undefined))
     if (attrName && !looksLikeCallList) return [{ name: attrName, arguments: bridgeArgsString(obj) }]
     const out = []
-    for (const item of obj) out.push(...bridgeCallsFromJsonValue(item, attrName))
+    for (const item of obj) out.push(...bridgeCallsFromJsonValue(item, attrName, schemaMap, schemaProps))
     return out
   }
   const envelope = obj.tool_calls ?? obj.calls
   if (Array.isArray(envelope) && obj.name === undefined && obj.function === undefined && obj.arguments === undefined) {
     const out = []
-    for (const item of envelope) out.push(...bridgeCallsFromJsonValue(item, attrName))
+    for (const item of envelope) out.push(...bridgeCallsFromJsonValue(item, attrName, schemaMap, schemaProps))
     return out
   }
   const fn = obj.function && typeof obj.function === "object" ? obj.function : null
-  const name = String(obj.name ?? fn?.name ?? obj.tool ?? attrName ?? "").trim()
+  const rawName = String(obj.name ?? fn?.name ?? obj.tool ?? attrName ?? "").trim()
+  const name = (schemaMap instanceof Map ? bridgeCanonicalToolName(rawName, schemaMapNamesSet(schemaMap)) : "") || rawName
   if (!name) return []
+  // 若 attrName 对应的工具 schema 本身声明了 arguments 属性，且对象没有另带 name 信封字段，
+  // 则整个 obj 就是它的参数对象（<tool_call name="dispatch">{"arguments":{"x":1}}</tool_call>）。
+  const effectiveSchemaProps = schemaMap instanceof Map ? (schemaMap.get(name) ?? schemaProps) : schemaProps
+  const schemaDeclaresArguments = Boolean(
+    effectiveSchemaProps &&
+      typeof effectiveSchemaProps === "object" &&
+      Object.prototype.hasOwnProperty.call(effectiveSchemaProps, "arguments"),
+  )
+  const directDispatchArgs = Boolean(attrName && schemaDeclaresArguments && obj.name === undefined)
   let args
-  if (obj.arguments !== undefined) args = obj.arguments
+  if (directDispatchArgs) args = obj
+  else if (obj.arguments !== undefined) args = obj.arguments
   else if (fn?.arguments !== undefined) args = fn.arguments
   else if (obj.parameters !== undefined) args = obj.parameters
   else if (obj.input !== undefined) args = obj.input
   else if (obj.args !== undefined) args = obj.args
   else if (attrName) args = obj
   else args = {}
+  if (directDispatchArgs || schemaDeclaresArguments) {
+    const normalized = normalizeCallArgsString(args, effectiveSchemaProps)
+    return normalized !== undefined ? [{ name, arguments: normalized }] : []
+  }
   return [{ name, arguments: bridgeArgsString(args) }]
+}
+
+function schemaMapNamesSet(schemaMap) {
+  return new Set(schemaMap.keys())
 }
 
 // ── 文本里的工具调用标记 ────────────────────────────────────────────
@@ -1307,9 +1444,14 @@ const DSML_TAG_SRC = `<\\/?${DSML}[^>]*>`
 const DSML_CALLS_CLOSE_SRC = `<\\/${DSML}\\s*calls\\s*>`
 const DSML_INVOKE_OPEN_SRC = `<${DSML}\\s*invoke\\b[^>]*>`
 const DSML_INVOKE_CLOSE_SRC = `<\\/${DSML}\\s*invoke\\s*>`
+const INVOKE_ANY_OPEN_SRC = `<(?:${DSML}\\s*)?invoke\\b[^>]*>`
+const INVOKE_ANY_CLOSE_SRC = `<\\/(?:${DSML}\\s*)?invoke\\s*>`
 const PARAM_OPEN_SRC = `<(?:${DSML}\\s*)?parameter\\b([^>]*)>`
 const PARAM_CLOSE_SRC = `<\\/(?:${DSML}\\s*)?\\s*parameter\\s*>`
-const MARKER_SRC = `(?:${TOOL_OPEN_SRC}|${TOOL_CLOSE_SRC}|${DSML_TAG_SRC}|<parameter\\b[^>]*>)`
+const PLAIN_INVOKE_OPEN_SRC = `<invoke\\b[^>]*>`
+const PLAIN_INVOKE_CLOSE_SRC = `<\\/invoke\\s*>`
+const BRACKET_CALL_OPEN_SRC = `\\[Tool Call(?::[ \\t]*[^\\]\\n]+)?\\]`
+const MARKER_SRC = `(?:${TOOL_OPEN_SRC}|${TOOL_CLOSE_SRC}|${DSML_TAG_SRC}|${PLAIN_INVOKE_OPEN_SRC}|${PLAIN_INVOKE_CLOSE_SRC}|<parameter\\b[^>]*>|${BRACKET_CALL_OPEN_SRC})`
 const NATIVE_FENCE_OPEN_SRC = "```action_json\\b[^\\n]*\\n?"
 
 function bridgeAttrValue(tag, name) {
@@ -1410,9 +1552,79 @@ function bridgeExtractParameters(body, schemaProps) {
   return args
 }
 
+/** 找非 JSON / 混合 invoke 区域的结束（闭标签、下一个 invoke 或下一个 tool_call） */
+function bridgeFindInvokeRegion(input, openEnd) {
+  const tail = input.slice(openEnd)
+  const close = bridgeRegex(INVOKE_ANY_CLOSE_SRC, "i").exec(tail)
+  const nextOpen = bridgeRegex(INVOKE_ANY_OPEN_SRC, "i").exec(tail)
+  const nextTool = bridgeRegex(TOOL_OPEN_SRC, "i").exec(tail)
+  let cut = tail.length
+  let end = openEnd + tail.length
+  if (close) {
+    cut = close.index
+    end = openEnd + close.index + close[0].length
+  }
+  for (const m of [nextOpen, nextTool]) {
+    if (m && m.index < cut) {
+      cut = m.index
+      end = openEnd + m.index
+    }
+  }
+  return { bodyEnd: openEnd + cut, end }
+}
+
+/**
+ * 把一段包含一个或多个 `<invoke ...>` 的文本逐个拆成独立调用。
+ * 修复旧版把整段 `<calls>` 交给 `bridgeExtractParameters`，把多个 invoke 的参数合并进第一个工具名的 bug。
+ */
+function bridgeParseInvokes(text, schemaMap) {
+  const src = String(text ?? "")
+  const openRe = bridgeRegex(INVOKE_ANY_OPEN_SRC, "gi")
+  const opens = []
+  let m
+  while ((m = openRe.exec(src)) !== null) {
+    opens.push({ start: m.index, tag: m[0], end: m.index + m[0].length })
+  }
+  const out = []
+  for (let i = 0; i < opens.length; i += 1) {
+    const cur = opens[i]
+    const nextStart = i + 1 < opens.length ? opens[i + 1].start : src.length
+    const tail = src.slice(cur.end, nextStart)
+    const close = bridgeRegex(INVOKE_ANY_CLOSE_SRC, "i").exec(tail)
+    const bodyEnd = close ? cur.end + close.index : nextStart
+    const body = src.slice(cur.end, bodyEnd)
+    const attrName = bridgeAttrValue(cur.tag, "name") || bridgeInvokeNameFrom(cur.tag)
+    if (!attrName || !body.trim()) continue
+    if (bridgeRegex(PARAM_OPEN_SRC).test(body)) {
+      const args = bridgeExtractParameters(body, schemaMap?.get(attrName))
+      if (Object.keys(args).length > 0) out.push({ name: attrName, arguments: JSON.stringify(args) })
+      continue
+    }
+    const value = bridgeExtractJsonValue(body)
+    if (value !== undefined) {
+      out.push(...bridgeCallsFromJsonValue(value, attrName, schemaMap, schemaMap?.get(attrName)))
+    }
+  }
+  return out
+}
+
+/** `<calls>` 块或 `<tool_call>` 体的统一入口：优先按独立 invoke 拆，其次按 JSON / 单参数块解析 */
+function bridgeParseBlockCalls(body, schemaMap, attrName = "") {
+  const text = String(body ?? "")
+  if (bridgeRegex(INVOKE_ANY_OPEN_SRC, "i").test(text)) {
+    const inv = bridgeParseInvokes(text, schemaMap)
+    if (inv.length > 0) return inv
+  }
+  return bridgeParseCallBody(text, attrName, schemaMap)
+}
+
 function bridgeParseCallBody(body, attrName, schemaMap) {
   const text = String(body ?? "")
   if (!text.trim()) return []
+  if (!attrName && bridgeRegex(INVOKE_ANY_OPEN_SRC, "i").test(text)) {
+    const inv = bridgeParseInvokes(text, schemaMap)
+    if (inv.length > 0) return inv
+  }
   if (bridgeRegex(PARAM_OPEN_SRC).test(text)) {
     const name = attrName || bridgeInvokeNameFrom(text)
     if (!name) return []
@@ -1422,7 +1634,8 @@ function bridgeParseCallBody(body, attrName, schemaMap) {
   }
   const value = bridgeExtractJsonValue(text)
   if (value === undefined) return []
-  return bridgeCallsFromJsonValue(value, attrName || bridgeInvokeNameFrom(text))
+  const effectiveAttr = attrName || bridgeInvokeNameFrom(text)
+  return bridgeCallsFromJsonValue(value, effectiveAttr, schemaMap, effectiveAttr ? schemaMap.get(effectiveAttr) : undefined)
 }
 
 function bridgeStableStringify(value) {
@@ -1441,35 +1654,18 @@ function bridgeCallSignature(call) {
   }
 }
 
-function bridgeNormalizeCandidate(call, allowedToolNames) {
+function bridgeNormalizeCandidate(call, allowedToolNames, schemaMap) {
   if (!call || typeof call.name !== "string") return null
-  const name = call.name.trim()
+  const name = bridgeCanonicalToolName(call.name, allowedToolNames)
   if (!name) return null
   // B1 fail-closed: 必须显式提供非空 allowedToolNames Set，空 Set 或缺失一律拒绝
   if (!(allowedToolNames instanceof Set) || allowedToolNames.size === 0 || !allowedToolNames.has(name)) {
     return null
   }
-  const rawArgs = call.arguments
-  let argsObj
-  if (typeof rawArgs === "string") {
-    const trimmed = rawArgs.trim()
-    if (!trimmed) {
-      argsObj = {}
-    } else {
-      try {
-        const parsed = JSON.parse(trimmed)
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-        argsObj = parsed
-      } catch {
-        return null
-      }
-    }
-  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-    argsObj = rawArgs
-  } else {
-    return null
-  }
-  return { name, arguments: JSON.stringify(argsObj) }
+  const schemaProps = schemaMap instanceof Map ? schemaMap.get(name) : undefined
+  const normalizedArgs = normalizeCallArgsString(call.arguments, schemaProps)
+  if (normalizedArgs === undefined) return null
+  return { name, arguments: normalizedArgs }
 }
 
 /** 找 <tool_call …> 的结束位置（非 JSON 形态：parameter / DSML 标记） */
@@ -1538,26 +1734,30 @@ function bridgeCleanupContent(text) {
  * @returns {{ content: string, calls: { name: string, arguments: string }[] }}
  */
 function parseBridgedContent(input, allowedToolNames, options = {}) {
-  if (typeof input !== "string" || !input) return { content: input ?? "", calls: [] }
+  const emptyResult = { content: input ?? "", calls: [], unparsedToolBlocks: 0, strippedUnparsed: false }
+  if (typeof input !== "string" || !input) return emptyResult
   const allowedActive = allowedToolNames instanceof Set && allowedToolNames.size > 0
-  if (!allowedActive) return { content: input, calls: [] }
+  if (!allowedActive) return { content: input, calls: [], unparsedToolBlocks: 0, strippedUnparsed: false }
   const isNative = options.format === "native"
+  const cleanMalformed = options.cleanMalformedToolText === true
   const nativeFenceTest = isNative && /```action_json/i.test(input)
-  if (!/</.test(input) && !nativeFenceTest) return { content: input, calls: [] }
-  if (!/tool_call|parameter|<[｜|]|<\/[｜|]|```action_json/i.test(input)) return { content: input, calls: [] }
+  if (!/</.test(input) && !nativeFenceTest && !/\[tool call/i.test(input)) return emptyResult
+  if (!/tool[ _]call|parameter|<[｜|]|<\/[｜|]|```action_json|<invoke\b/i.test(input)) return emptyResult
 
   const schemaMap = bridgeToolSchemaMap(options.tools)
   const calls = []
   const seen = new Set()
-  const addCall = (raw) => {
-    const call = bridgeNormalizeCandidate(raw, allowedToolNames)
-    if (!call) return false
+  let unparsedToolBlocks = 0
+  let strippedUnparsed = false
+
+  const addNormalized = (call) => {
     const key = bridgeCallSignature(call)
     if (seen.has(key)) return false
     seen.add(key)
     calls.push(call)
     return true
   }
+  const normalizeList = (rawList) => rawList.map((c) => bridgeNormalizeCandidate(c, allowedToolNames, schemaMap)).filter(Boolean)
 
   let out = ""
   let last = 0
@@ -1577,9 +1777,49 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
       const closeIdx = tail.indexOf("```")
       const body = closeIdx >= 0 ? tail.slice(0, closeIdx) : tail
       const endAbs = closeIdx >= 0 ? end + closeIdx + 3 : input.length
-      for (const c of bridgeParseCallBody(body, "", schemaMap)) addCall(c)
+      const normalized = normalizeList(bridgeParseBlockCalls(body, schemaMap))
+      for (const c of normalized) addNormalized(c)
+      if (normalized.length === 0 && body.trim()) unparsedToolBlocks += 1
       end = endAbs
       strip = true
+    } else if (/^\[Tool Call/i.test(tag)) {
+      // 模型仿照历史 [Tool Result: name] 写出的 [Tool Call: name]\n{...}（可带 ```json 围栏）
+      const bm = /^\[Tool Call(?::[ \t]*([^\]\n]+))?\]$/i.exec(tag)
+      const attrName = (bm?.[1] ?? "").trim()
+      const tail = input.slice(end)
+      const ws = tail.match(/^\s*/)?.[0].length ?? 0
+      const afterWs = tail.slice(ws)
+      const fence = /^```(?:json)?[ \t]*\r?\n/i.exec(afterWs)
+      const fenceLen = fence ? fence[0].length : 0
+      const bodyStart = afterWs.slice(fenceLen)
+      if (bodyStart.startsWith("{") || bodyStart.startsWith("[")) {
+        const jsonEndRel = bridgeFindJsonValueEnd(bodyStart, 0)
+        if (jsonEndRel >= 0) {
+          const jsonText = bodyStart.slice(0, jsonEndRel + 1)
+          let endAbs = end + ws + fenceLen + jsonEndRel + 1
+          if (fenceLen) {
+            const closeFence = /^[ \t]*(?:\r?\n)?[ \t]*```/.exec(input.slice(endAbs))
+            if (closeFence) endAbs += closeFence[0].length
+          }
+          let value
+          try {
+            value = bridgeParseJsonLoose(jsonText)
+          } catch {
+            value = undefined
+          }
+          const rawCalls = value !== undefined ? bridgeCallsFromJsonValue(value, attrName, schemaMap, attrName ? schemaMap.get(attrName) : undefined) : []
+          const normalized = normalizeList(rawCalls)
+          end = endAbs
+          if (normalized.length > 0) {
+            for (const c of normalized) addNormalized(c)
+            strip = true
+          } else {
+            unparsedToolBlocks += 1
+            strip = cleanMalformed
+            if (cleanMalformed) strippedUnparsed = true
+          }
+        }
+      }
     } else if (/^<tool_call\b/i.test(tag)) {
       const attrName = bridgeAttrValue(tag, "name")
       const rest = input.slice(end)
@@ -1588,7 +1828,9 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
       const looksStructured =
         after.startsWith("{") ||
         /^<parameter\b/i.test(after) ||
-        bridgeRegex(`^<(?:${DSML}|\\/?${DSML})`, "i").test(after)
+        bridgeRegex(`^<(?:${DSML}|\\/?${DSML})`, "i").test(after) ||
+        bridgeRegex(`^<${DSML}\\s*invoke`, "i").test(after) ||
+        /^<invoke\b/i.test(after)
       if (looksStructured) {
         let endAbs
         let bodyText
@@ -1601,27 +1843,28 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
             markerRe.lastIndex = last
             continue
           }
+          const relIdx = Number.isFinite(m.endIdx) ? m.endIdx : rest.length
           if (m.kind === "complete") {
             bodyText = m.jsonText
-            endAbs = end + m.endIdx
+            endAbs = end + relIdx
           } else {
-            endAbs = end + m.endIdx
-            bodyText = rest.slice(lead, m.endIdx)
+            endAbs = end + relIdx
+            bodyText = rest.slice(lead, relIdx)
           }
         } else {
           const region = bridgeFindToolCallRegion(input, end)
           bodyText = input.slice(end, region.bodyEnd)
           endAbs = region.end
         }
-        const normalized = bridgeParseCallBody(bodyText, attrName, schemaMap)
-          .map((c) => bridgeNormalizeCandidate(c, allowedToolNames))
-          .filter(Boolean)
+        const normalized = normalizeList(bridgeParseBlockCalls(bodyText, schemaMap, attrName))
         if (normalized.length > 0) {
-          for (const c of normalized) addCall(c)
+          for (const c of normalized) addNormalized(c)
           strip = true
         } else {
-          // 无名 <tool_call> 的未知工具 / 非法 JSON 保留原文；命名标签是明确标记，照剥
-          strip = Boolean(attrName)
+          unparsedToolBlocks += 1
+          // 默认（未开 cleanMalformed）保持既有 fail-closed 契约；loader 开启后坏块照剥不泄漏
+          strip = cleanMalformed || Boolean(attrName)
+          if (cleanMalformed) strippedUnparsed = true
         }
         end = endAbs
       } else if (attrName) {
@@ -1646,14 +1889,25 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
       if (tagName === "calls") {
         const region = bridgeFindClosingRegion(input, end, DSML_CALLS_CLOSE_SRC)
         const body = input.slice(end, region.bodyEnd)
-        for (const c of bridgeParseCallBody(body, "", schemaMap)) addCall(c)
+        // 逐 invoke 拆开解析，绝不把多个 invoke 的参数合并进第一个
+        const normalized = normalizeList(bridgeParseBlockCalls(body, schemaMap))
+        for (const c of normalized) addNormalized(c)
+        if (normalized.length === 0 && body.trim()) {
+          unparsedToolBlocks += 1
+          if (cleanMalformed) strippedUnparsed = true
+        }
         end = region.end
         strip = true
       } else if (tagName === "invoke") {
         const region = bridgeFindClosingRegion(input, end, DSML_INVOKE_CLOSE_SRC)
         const body = input.slice(end, region.bodyEnd)
         const attrName = bridgeAttrValue(tag, "name") || bridgeInvokeNameFrom(tag)
-        for (const c of bridgeParseCallBody(body, attrName, schemaMap)) addCall(c)
+        const normalized = normalizeList(bridgeParseCallBody(body, attrName, schemaMap))
+        for (const c of normalized) addNormalized(c)
+        if (normalized.length === 0 && body.trim()) {
+          unparsedToolBlocks += 1
+          if (cleanMalformed) strippedUnparsed = true
+        }
         end = region.end
         strip = true
       } else if (tagName === "parameter") {
@@ -1664,7 +1918,22 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
         end = start + tag.length
         strip = true
       }
-    } else if (/^<\/tool_call\s*>$/i.test(tag)) {
+    } else if (/^<invoke\b/i.test(tag)) {
+      // 非 DSML 的裸 <invoke name="..."> 文本工具调用
+      const attrName = bridgeAttrValue(tag, "name")
+      const region = bridgeFindInvokeRegion(input, end)
+      const body = input.slice(end, region.bodyEnd)
+      const normalized = normalizeList(bridgeParseCallBody(body, attrName, schemaMap))
+      end = region.end
+      if (normalized.length > 0) {
+        for (const c of normalized) addNormalized(c)
+        strip = true
+      } else {
+        if (body.trim()) unparsedToolBlocks += 1
+        strip = cleanMalformed || Boolean(attrName)
+        if (cleanMalformed && strip && body.trim()) strippedUnparsed = true
+      }
+    } else if (/^<\/invoke\s*>$/i.test(tag) || /^<\/tool_call\s*>$/i.test(tag)) {
       // 游离的闭合标签：剥掉
       end = start + tag.length
       strip = true
@@ -1686,8 +1955,8 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
   }
   out += input.slice(last)
 
-  if (!changed) return { content: input, calls }
-  return { content: bridgeCleanupContent(out), calls }
+  if (!changed) return { content: input, calls, unparsedToolBlocks, strippedUnparsed }
+  return { content: bridgeCleanupContent(out), calls, unparsedToolBlocks, strippedUnparsed }
 }
 
 /**
@@ -1696,7 +1965,7 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
  *
  * @param {string} text
  * @param {Set<string>} [allowedToolNames]
- * @param {{ format?: "xml" | "native", tools?: any[] }} [options]
+ * @param {{ format?: "xml" | "native", tools?: any[], cleanMalformedToolText?: boolean }} [options]
  * @returns {{ content: string, toolCalls: Array<{ id: string, type: "function", function: { name: string, arguments: string } }> }}
  */
 export function extractBridgedToolCalls(text, allowedToolNames, options = {}) {
@@ -1731,6 +2000,27 @@ function bridgeFilterNewParsedCalls(calls, existingSignatures) {
     if (seen.has(key)) continue
     seen.add(key)
     out.push(c)
+  }
+  return out
+}
+
+const MALFORMED_TOOL_FALLBACK_TEXT =
+  "[Marvis 桥接提示：模型本轮输出的工具调用文本格式不完整，未能安全解析执行；请重试本次操作或换个说法。]"
+
+/** 归一上游原生 tool_calls 的 arguments（解套娃 / 二次字符串化），返回 OpenAI tool_call 对象数组 */
+function normalizeNativeToolCalls(nativeByIndex, allowedToolNames, schemaMap) {
+  const out = []
+  const entries = [...nativeByIndex.entries()].sort((a, b) => a[0] - b[0])
+  for (const [, c] of entries) {
+    const name = String(c.name || "").trim()
+    if (!name) continue
+    const schemaProps = schemaMap instanceof Map ? schemaMap.get(name) : undefined
+    const normArgs = normalizeCallArgsString(c.arguments, schemaProps)
+    out.push({
+      id: c.id || newCallId(),
+      type: "function",
+      function: { name, arguments: normArgs !== undefined ? normArgs : c.arguments || "{}" },
+    })
   }
   return out
 }
@@ -1771,12 +2061,19 @@ function analyzeNativeToolCallDeltas(deltas) {
  *   maxTokens?: number,
  *   emptyReplyRetries?: number,
  *   prematureLengthRetries?: number,
+ *   malformedToolRetries?: number,
+ *   cleanMalformedToolText?: boolean,
  *   retryDelayMs?: number,
  * }} [options]
  */
 export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
   const allowed = allowedToolNames instanceof Set ? allowedToolNames : new Set()
-  const parseOptions = { format: options.format, tools: options.tools }
+  const parseOptions = {
+    format: options.format,
+    tools: options.tools,
+    cleanMalformedToolText: options.cleanMalformedToolText === true,
+  }
+  const schemaMap = bridgeToolSchemaMap(options.tools)
   const retrySource = typeof options.retry === "function" ? options.retry : null
   const maxEmptyRetries = Number.isFinite(options.emptyReplyRetries)
     ? Math.max(0, Math.trunc(options.emptyReplyRetries))
@@ -1784,6 +2081,11 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
   const maxCutRetries = Number.isFinite(options.prematureLengthRetries)
     ? Math.max(0, Math.trunc(options.prematureLengthRetries))
     : PREMATURE_LENGTH_RETRIES
+  const maxMalformedRetries = Number.isFinite(options.malformedToolRetries)
+    ? Math.max(0, Math.trunc(options.malformedToolRetries))
+    : options.cleanMalformedToolText === true
+      ? 1
+      : 0
   const retryDelayMs = Number.isFinite(options.retryDelayMs)
     ? Math.max(0, options.retryDelayMs)
     : BRIDGE_RETRY_DELAY_MS
@@ -1972,6 +2274,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
   async function consumeBody(body, controller) {
     const reader = body.getReader()
     const dec = new TextDecoder()
+    let readFailed = false
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -1984,6 +2287,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       }
     } catch {
       /* 重试流中断：按已积累内容收尾，不再抛给客户端 */
+      readFailed = true
     } finally {
       try {
         reader.releaseLock?.()
@@ -1991,7 +2295,9 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
         /* 忽略 */
       }
     }
-    return finishFeed(controller)
+    const finished = finishFeed(controller)
+    finished.streamErrored = readFailed
+    return finished
   }
 
   function evaluateAttempt(a) {
@@ -1999,6 +2305,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
     let allEmpty = hasChoices
     let isLength = false
     let isFilter = false
+    let unparsed = 0
     for (const st of a.choices.values()) {
       const parsed = parseBridgedContent(st.content, allowed, parseOptions)
       const hasContent = parsed.content.trim().length > 0
@@ -2006,17 +2313,19 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       if (hasContent || hasCalls) allEmpty = false
       if (st.finishReason === "length") isLength = true
       if (st.finishReason === "filter") isFilter = true
+      unparsed += parsed.unparsedToolBlocks || 0
     }
     const empty = hasChoices && allEmpty && !isLength && !isFilter
     const premature = isLength && maxTokens > 0 && isPrematureLengthStop(a.usage, maxTokens)
-    return { empty, premature }
+    const malformed = allowed.size > 0 && unparsed > 0
+    return { empty, premature, malformed, streamErrored: Boolean(a.streamErrored) }
   }
 
   function finalizeSse(controller, a) {
     const choiceIndices = [...a.choices.keys()]
     for (const cIdx of choiceIndices) {
       const st = stateIn(a, cIdx)
-      const { content, calls } = parseBridgedContent(st.content, allowed, parseOptions)
+      const { content, calls, strippedUnparsed } = parseBridgedContent(st.content, allowed, parseOptions)
       if (!emittedRoles.has(cIdx)) {
         emittedRoles.add(cIdx)
         emitDelta(controller, cIdx, { role: "assistant" }, null)
@@ -2025,15 +2334,22 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
         emitDelta(controller, cIdx, { reasoning_content: st.deferredReasoning }, null)
       }
       for (const extra of st.extraDeltas) emitDelta(controller, cIdx, extra, null)
-      if (content) emitDelta(controller, cIdx, { content }, null)
       const native = analyzeNativeToolCallDeltas(st.nativeToolCallDeltas)
-      for (const arr of st.nativeToolCallDeltas) emitDelta(controller, cIdx, { tool_calls: arr }, null)
-      const existingSignatures = new Set()
-      for (const c of native.byIndex.values()) {
-        existingSignatures.add(bridgeCallSignature({ name: c.name, arguments: c.arguments }))
-      }
+      const nativeCalls = normalizeNativeToolCalls(native.byIndex, allowed, schemaMap)
+      const existingSignatures = bridgeExistingCallSignatures(nativeCalls)
       const newCalls = bridgeFilterNewParsedCalls(calls, existingSignatures)
       let nextIdx = native.maxIndex + 1
+      const hasCalls = nativeCalls.length > 0 || newCalls.length > 0
+      const outContent =
+        content || (parseOptions.cleanMalformedToolText && strippedUnparsed && !hasCalls ? MALFORMED_TOOL_FALLBACK_TEXT : content)
+      if (outContent) emitDelta(controller, cIdx, { content: outContent }, null)
+      // 原生调用按各自 index 发聚合后的完整单帧（避免上游碎片里重复/缺 index）
+      const nativeIndices = [...native.byIndex.keys()].sort((x, y) => x - y)
+      nativeCalls.forEach((tc, i) => {
+        const idx = nativeIndices[i] ?? i
+        nextIdx = Math.max(nextIdx, idx + 1)
+        emitDelta(controller, cIdx, { tool_calls: [{ index: idx, ...tc }] }, null)
+      })
       for (const c of newCalls) {
         emitDelta(
           controller,
@@ -2051,7 +2367,6 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
           null,
         )
       }
-      const hasCalls = native.maxIndex >= 0 || newCalls.length > 0
       let finish = st.finishReason
       if (hasCalls && (finish === "stop" || finish == null)) finish = "tool_calls"
       if (finish == null) finish = "stop"
@@ -2080,29 +2395,45 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       const cIdx = Number.isInteger(choice.index) ? choice.index : 0
       const st = stateIn(a, cIdx)
       const originalContent = typeof msg.content === "string" ? msg.content : ""
-      const { content, calls } = parseBridgedContent(originalContent, allowed, parseOptions)
+      const { content, calls, strippedUnparsed } = parseBridgedContent(originalContent, allowed, parseOptions)
       const existing = Array.isArray(msg.tool_calls) ? msg.tool_calls : []
       // native tool_calls（来自 JSON 响应）与文本解析出的调用合并去重
-      const nativeAnalysis = analyzeNativeToolCallDeltas(st.nativeToolCallDeltas)
-      const existingSignatures = bridgeExistingCallSignatures(existing)
-      for (const c of nativeAnalysis.byIndex.values()) {
-        existingSignatures.add(bridgeCallSignature({ name: c.name, arguments: c.arguments }))
+      const nativeByIdx = new Map()
+      let nextNativeIdx = 0
+      for (const tc of existing) {
+        nativeByIdx.set(nextNativeIdx++, {
+          id: tc?.id || "",
+          name: tc?.function?.name ?? tc?.name ?? "",
+          arguments: tc?.function?.arguments ?? tc?.arguments ?? "{}",
+        })
       }
+      const nativeCalls = normalizeNativeToolCalls(nativeByIdx, allowed, schemaMap)
+      const existingSignatures = bridgeExistingCallSignatures(nativeCalls)
       const newCalls = bridgeFilterNewParsedCalls(calls, existingSignatures)
       const contentChanged = content !== originalContent
-      if (newCalls.length === 0 && !contentChanged) return choice
       const newToolCalls = newCalls.map((c) => ({
         id: newCallId(),
         type: "function",
         function: { name: c.name, arguments: c.arguments },
       }))
+      const mergedToolCalls = [...nativeCalls, ...newToolCalls]
+      const nativeChanged = JSON.stringify(existing) !== JSON.stringify(nativeCalls)
+      if (newCalls.length === 0 && !contentChanged && !nativeChanged) return choice
+      const finalContent =
+        content.length > 0
+          ? content
+          : parseOptions.cleanMalformedToolText && strippedUnparsed && mergedToolCalls.length === 0
+            ? MALFORMED_TOOL_FALLBACK_TEXT
+            : contentChanged || mergedToolCalls.length > 0
+              ? null
+              : msg.content
       return {
         ...choice,
-        finish_reason: newCalls.length > 0 ? "tool_calls" : choice.finish_reason,
+        finish_reason: mergedToolCalls.length > 0 && (newCalls.length > 0 || choice.finish_reason === "stop" || choice.finish_reason == null) ? "tool_calls" : choice.finish_reason,
         message: {
           ...msg,
-          content: content.length > 0 ? content : contentChanged ? null : msg.content,
-          ...(newCalls.length > 0 ? { tool_calls: [...existing, ...newToolCalls] } : {}),
+          content: finalContent,
+          ...(mergedToolCalls.length > 0 ? { tool_calls: mergedToolCalls } : {}),
         },
       }
     })
@@ -2119,11 +2450,13 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       let current = finishFeed(controller)
       let emptyUsed = 0
       let cutUsed = 0
+      let malformedUsed = 0
       while (retrySource) {
         const ev = evaluateAttempt(current)
         let kind = null
         if (ev.empty && emptyUsed < maxEmptyRetries) kind = "empty"
-        else if (ev.premature && cutUsed < maxCutRetries) kind = "cut"
+        else if ((ev.premature || ev.streamErrored) && cutUsed < maxCutRetries) kind = "cut"
+        else if (ev.malformed && malformedUsed < maxMalformedRetries) kind = "malformed"
         if (!kind) break
         const previous = current
         if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
@@ -2143,7 +2476,8 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
           break
         }
         if (kind === "empty") emptyUsed += 1
-        else cutUsed += 1
+        else if (kind === "cut") cutUsed += 1
+        else malformedUsed += 1
         mode = null
         rawBuffer = ""
         decoder = new TextDecoder()
