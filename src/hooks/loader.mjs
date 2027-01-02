@@ -49,9 +49,8 @@ const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
 
 /**
  * 请求形状已按 Hello + 无 tools 桥接后仍返回 4100406：实测是账号级限流/临时风控（连 hi 也回它），不是内容审查。
- * 默认不在插件内叠睡眠重试：上游 0.15s 秒拒，插件睡 5.5s 再叠 Magpie 对 failRate 429 的 rateRetries=3 实测会放大成
- * 62 秒 / 9 次上游请求。交给 Magpie 按 Retry-After 统一间隔重试（Retry-After=5 ≤ Magpie longestPause 8s，走短间隔分支），
- * Magpie 还能在重试间换号或走分组切换（插件内层只会打同一账号）。确需插件内重试可用 options.rateLimitRetryDelaysMs 显式开启。
+ * 默认不在插件内叠睡眠重试：上游 0.15s 秒拒，窗口本身可持续数十分钟，内层睡眠只会拖慢首错时间并持续戳风控桶。
+ * 重试/换成员切换交给 Magpie 的 policyRefusal 路由语义（failRefused、不冷却账号）。确需插件内重试可用 options.rateLimitRetryDelaysMs 显式开启。
  */
 const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
 /**
@@ -61,8 +60,8 @@ const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
 const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400])
 
 const RATE_LIMIT_4100406_HINT =
-  "腾讯 Marvis 上游临时限流（rate limit / 频率限制，上游返回 4100406）：请求频率暂时过高，" +
-  "请按 Retry-After 稍后重试（Magpie 会自动间隔重试或切换可用线路）；账号登录态正常，不是密钥问题。"
+  "腾讯 Marvis 上游临时限流/风控窗口（上游码 4100406）：这是账号级临时限流，不是密钥失效，也不是你的提示词内容违规。" +
+  "当前请求已满足 Hello 桥接形状仍被上游窗口拦截；在路由组中 Magpie 会立即切换其他成员，单独使用该模型时请稍等窗口恢复后再试。"
 
 function isUpstream4100406(text) {
   const s = String(text ?? "")
@@ -794,9 +793,13 @@ export function loaderHook(input, options = {}) {
         if (!upstream.enabled && RISK_BLOCK.test(text)) {
           return riskBlockedResponse(text, creds)
         }
-        // 4100406「非法请求」在 Hello + 无 tools 桥接形状下实测为上游临时限流/风控（分钟级窗口）。
-        // 默认直接回 429 + Retry-After: 5 交给 Magpie 按 failRate / busy 做间隔 5s 重试或换号（插件内不叠睡眠），
-        // 不误报 403 content_filtered；只有显式传了 rateLimitRetryDelaysMs 才在插件内先退避重试。
+        // 4100406「非法请求」在 Hello + 无 tools 桥接形状下实测为账号级上游临时限流窗口（可持续数十分钟）。
+        // 本机 Magpie 路由日志实测对比：
+        //   · 回 429 failRate 会进 rateRest 冷却梯度，单模型 8 次 tries 空转 ~56s 仍失败；
+        //   · 回 400 + type:"content_filter" + code:"rate_policy"（命中 Magpie policyCode ^[a-z]+_policy$ 与 content_filter 约定）
+        //     走 policyRefusal → failRefused、By:"off"、Rest:nil（不冷却账号、不计失败）：路由组只问本插件 1 次即切下一成员，
+        //     单模型也快速返回不空转（对比原 code:"content_filtered" 不在 filterReasons 内，只落 failOther 无分组切换语义）。
+        // 插件内默认不叠睡眠重试；仅当显式传了 options.rateLimitRetryDelaysMs 才先退避重试。
         if (!upstream.enabled && response.status === 403 && isUpstream4100406(text)) {
           for (const rawDelay of rateLimitRetryDelays) {
             const delay = Number(rawDelay) || 0
@@ -828,13 +831,7 @@ export function loaderHook(input, options = {}) {
             if (!(response.status === 403 && isUpstream4100406(text))) break
           }
           if (response.status === 403 && isUpstream4100406(text)) {
-            return errorResponse(
-              429,
-              "rate_limit_exceeded",
-              RATE_LIMIT_4100406_HINT,
-              { "Retry-After": "5" },
-              "rate_limit_error",
-            )
+            return errorResponse(400, "rate_policy", RATE_LIMIT_4100406_HINT, {}, "content_filter")
           }
         }
         // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。

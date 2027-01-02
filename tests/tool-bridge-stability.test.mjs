@@ -364,24 +364,6 @@ function noStreamBody(text = "pong") {
   })
 }
 
-test("4100406 默认立即回 429 + Retry-After:5（插件内只出网 1 次，不与 Magpie rateRetries 叠乘成 62s/9 次）", async () => {
-  const s = stubFetch(() => jsonResp(403, { code: 4100406, msg: "非法请求" }))
-  try {
-    const loader = await loaderHook({}, fastLoaderOptions)(async () => AUTH)
-    const res = await loader.fetch(CHAT_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "deepseek-v4-flash-official", stream: false, messages: [{ role: "user", content: "hi" }] }),
-    })
-    assert.equal(res.status, 429)
-    assert.equal(res.headers.get("retry-after"), "5")
-    assert.equal(s.calls.length, 1, "默认插件内不睡眠重试，交给 Magpie 按 Retry-After 间隔重试/换号")
-    assert.equal((await res.json()).error.code, "rate_limit_exceeded")
-  } finally {
-    s.restore()
-  }
-})
-
 test("显式配置 rateLimitRetryDelaysMs 时插件内退避重试一次即恢复 200", async () => {
   const s = stubFetch((_u, _init, n) => (n < 2 ? jsonResp(403, { code: 4100406, msg: "非法请求" }) : noStreamBody("恢复成功")))
   try {
@@ -399,7 +381,7 @@ test("显式配置 rateLimitRetryDelaysMs 时插件内退避重试一次即恢�
   }
 })
 
-test("持续 4100406（账号级限流冷却）：返回 429 rate_limit_error + Retry-After，不误判额度耗尽或内容审查", async () => {
+test("持续 4100406：默认返回 400 rate_policy + content_filter，命中 policyRefusal 且不冷却账号", async () => {
   const s = stubFetch(() => jsonResp(403, { code: 4100406, msg: "非法请求" }))
   try {
     const loader = await loaderHook({}, fastLoaderOptions)(async () => AUTH)
@@ -408,14 +390,16 @@ test("持续 4100406（账号级限流冷却）：返回 429 rate_limit_error + 
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "deepseek-v4-flash-official", stream: true, messages: [{ role: "user", content: "hi" }] }),
     })
-    assert.equal(res.status, 429)
-    assert.ok(Number(res.headers.get("retry-after")) >= 1, "必须带 Retry-After 秒数")
+    assert.equal(res.status, 400)
     const body = await res.json()
-    assert.equal(body.error.type, "rate_limit_error")
-    assert.equal(body.error.code, "rate_limit_exceeded")
+    assert.equal(body.error.type, "content_filter", "Magpie policyRefusal 插件约定 type")
+    assert.equal(body.error.code, "rate_policy", "匹配 Magpie policyCode ^[a-z]+_policy$，与内容违规码区分")
+    assert.match(body.error.code, /^[a-z]+_policy$/)
     const raw = JSON.stringify(body)
-    assert.equal(/content_filtered|内容拦截|quota|额度|用量|上限/i.test(raw), false, `429 文案不得触发 Magpie failQuota/content_filtered：${raw}`)
-    assert.match(body.error.message, /rate limit|频率|限流/i)
+    assert.equal(/内容拦截|quota|额度|用量|上限/i.test(raw), false, `文案不得触发 failQuota 或让用户误以为内容审查：${raw}`)
+    assert.match(body.error.message, /限流|4100406/)
+    assert.match(body.error.message, /不是.*登录|登录态正常|不是密钥/)
+    assert.equal(s.calls.length, 1, "默认插件内 0 睡眠重试，只出网 1 次")
   } finally {
     s.restore()
   }
