@@ -270,11 +270,7 @@ test("上游 5104002 RPC 500 原样透出（不全局映射成 404）", async ()
   try {
     const req = requestFor("main-auto", false)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 3, "5104002 会依次试 2 个活槽后仍原样透出")
-    assert.deepEqual(
-      s.calls.map((c) => JSON.parse(c.init.body).model),
-      ["main-auto", "qwen-memory-compression-int8", "observation-compress-model"],
-    )
+    assert.equal(s.calls.length, 1)
     assert.equal(res.status, 500, "5104002 是 RPC 故障，不能当模型失效")
     assert.equal((await res.json()).code, 5104002)
   } finally {

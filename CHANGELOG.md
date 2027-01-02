@@ -3,6 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.13 — 2027-01-02
+
+**修（上游 `/v1/chat/completions` 真实模型复活：`system="Hello"` + 文本工具桥接，恢复 DeepSeek V4.1 Flash / Hy4 等真实槽位）**
+
+- 根因：2027-01-02 上游 `/v1/chat/completions` 按请求形状校验——`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`；满足形状后 `deepseek-v4.1-flash-external`、`deepseek-v4-flash-official`、`deepseek-v4-flash-volcengine`、`deepseek-v4.1-flash-h20`、`hy4`、`hy4-flash`、`main-auto` 等真实模型槽位都返回 200（此前「`/v1/messages` 只剩 3 个内部槽位」的结论作废，0.3.12 撤回）
+- `src/hooks/loader.mjs` 重写：恢复 `/v1/chat/completions`；每个请求出网前统一套用文本桥接——`system` 固定为 `Hello`，调用方 system/developer 文本与完整工具目录折进首条 user 消息，历史 `assistant.tool_calls` 与 `role:"tool"` 摊平成文本，移除 `tools`/`tool_choice`；响应侧把 `<tool_call>` 还原为 OpenAI `tool_calls`；保留 401/风控/4130001/5104002/403/3000100 错误分流与 3000100 换槽重试
+- `src/marvis/tool-bridge.mjs`：`findToolCallEnd` 在 JSON 已闭合但缺 `</tool_call>` 时按完整调用处理（实测 `hy4` 常省闭标签，之前整块漏成正文）
+- 删除已失效的旧 403 多级兜底与首行开关：`src/marvis/forbidden-evidence.mjs`、`panel/` 面板、`PLUGIN_OPTIONS` / `FIRST_LINE_OPTION_KEY` 及相关测试；`package.json` 去掉 `magpie.options` / `magpie.panels` / `optionsExample`
+- `scripts/probe-served-model.mjs` 改打 `/v1/chat/completions` + `system=Hello`，兼容无后缀 `marvis` 账号键
+- 回归：`tests/loader-403-bridge.test.mjs` / `tests/loader-model-support.test.mjs` 改写为 Hello 桥接用例（含 hy4 未闭合 `<tool_call>`）；全量 219 项（215 过、4 skip、0 失败）；真实账号端到端：7 个真实槽位带 tools 全部 200 并返回 `tool_calls`（含 hy4 / hy4-flash），流式 200，多轮 tool 历史 200
+
 ## 0.3.11 — 2027-01-02
 
 **修（2027-01-01 20:10 起上游 `/v1/chat/completions` 对本地直连全量 4100406：改打同网关 `/v1/messages`，原生 tools + 活槽兜底）**

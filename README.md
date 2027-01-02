@@ -16,8 +16,8 @@
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
 - **卡片写真实模型名** —— 显示的就是上游实际服务的模型，不用猜槽位名
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
-- **工具调用 + 识图** —— 2027-01-01 20:10 起上游 `/v1/chat/completions` 对本地直连一律 4100406（官方客户端 agent.run 已迁云端长连接），插件改打同网关 `/v1/messages`：`system` / `tools` / 流式原样透传，`tools` 原生可用；除内部槽位外的后端已下线（500 `5104002`），插件自动依次换 `main-auto` → `qwen-memory-compression-int8` → `observation-compress-model` 重发（显式槽位 10 分钟内记住死槽，直接走活槽）。旧的 403 文本桥接仅在旧通道兜底里保留
-- **system 提示词可用** —— `/v1/messages` 接受自定义 system 与 `developer` 角色（出网前归一为 system），不再需要官方 Marvis 模板前缀
+- **工具调用 + 识图** —— 2027-01-02 起上游 `/v1/chat/completions` 按请求形状校验：`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`。插件出网前统一走文本桥接：`system` 固定 `Hello`，你的 system 文本与完整工具目录折进首条 user 消息，历史 `tool_calls` / `tool` 结果摊平成文本；响应里的 `<tool_call>`（含 hy4 常见的未闭合块）还原成标准 `tool_calls`。满足形状后真实模型槽位（DeepSeek V4.1 Flash 系、Hy4 / Hy4 Flash、识图槽位等）都恢复 200，流式逐片透传
+- **system 提示词可用** —— 调用方的 system / developer 文本会原样保留并折进首条 user 消息（上游只认 `system="Hello"`），不再需要官方 Marvis 模板前缀
 - **额度条准确** —— 读 `/v3/marvis_get_wallet` 的四个字段，空号就显示空
 - **多账号** —— 每个账号独立额度与冷却，额度耗尽按路由策略切号
 - **可换上游** —— `MARVIS_UPSTREAM_BASE_URL` 可指向本机网关或中转
@@ -89,7 +89,7 @@ magpie plugin list
 
 **微信登录用的是谁的 appid？** 官方客户端自带的公开值，已内置。要换设 `MARVIS_WX_APP_ID`。
 
-**为什么选 `DeepSeek V4.1 Flash 1017` 或 `hy4` 也能用？** 2027-01-01 20:10 起 `/v1/chat/completions` 对本地直连全量 4100406，且 `/v1/messages` 上除内部槽位外后端已下线（500 `5104002`）。插件会自动换还活着的内部槽位（`main-auto` / `qwen-memory-compression-int8` / `observation-compress-model`）重发，所以卡片上选哪个模型都能出结果，但实际模型已不是名字对应的那个；质量、上下文与配额上限未知。
+**为什么上游一直 403 / 4100406？** 2027-01-02 起 `/v1/chat/completions` 只接受 `system` 为字面量 `Hello`（或完整官方模板）且不能带非空 `tools` 字段；插件已自动改成 Hello 文本桥接，无需手动处理。若仍失败，多半是上游规则又变了，带上 system 首行与工具数量到 QQ 群 451129479 反馈。
 
 ## 参考源
 

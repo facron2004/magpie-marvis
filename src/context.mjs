@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.11"
+export const PLUGIN_VERSION = "0.3.13"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
@@ -156,91 +156,6 @@ const TABLE = [
 export const MODEL_ALIASES = Object.freeze(
   Object.fromEntries(TABLE.map(([id], index) => [String(index), id])),
 )
-
-/**
- * provider 卡片里的开关（magpie 的 `auth.options`，#2038）。
- *
- * magpie 把每条渲染成一行 Off/On 开关，放在供应商编辑器里（和账号、路由、模型同一张卡），
- * 用户点一下立刻保存；插件用 `input.magpie.option("marvis", key)` 读，
- * **改完不用重启、下一个请求就生效**。
- *
- * 位置：条目上写 `placement: "top"` 就会被画在**账号下面、路由上面**（magpie #5269）；
- * 不写（或写别的）则排在模型之后、高级折叠之前。我们两条都放 top —— 这两个开关是这张卡上
- * 唯一需要用户先看的设置，排在路由/模型之后基本等于找不到。
- *
- * 字段约束（magpie 侧强校验，写错就整条被丢）：`key` 必须 `[a-z0-9_-]{1,40}` 且唯一；
- * `label` ≤60 字符；`description` ≤300；`labels` / `descriptions` / `confirms` 是多语言版本
- * （`{"zh": "…"}`），`label` 本身必须留着，老版本 magpie 只读它。最多 16 条。
- *
- * ⚠ **这里不写 `description`**：magpie 的 `.plugin-options`（`plugin-options` 是
- * `display:flex` 的 `.stack`）只给每个选项留了一行的高度，多出来的那行会**压在下一个 field
- * （模型列表）上**（0.2.47 / 0.2.48 实测，两张截图）。插件的渲染自己改不了，能改的只有
- * 「让每条只占一行」—— 所以说明写进 `label`（≤60 字符），`description` 一律留空。
- */
-/**
- * 插件选项里的那个键：**就是给用户看的字段名**，所以用中文。
- *
- * 设置 → 插件 → 本插件那一行的「选项」框里，用户看到的就是
- * `{ "提示词首行替换": "You are a helpful assistant." }`。
- * 键名是我们自己定的（magpie 只要求值是一个对象），随时能改；改成中文以后
- * 不用猜 `text` 是什么意思。老版本存过的 `text` / `firstLine.text` 仍然读。
- */
-export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
-
-export const PLUGIN_OPTIONS = Object.freeze([
-  Object.freeze({
-    key: "first_line_fallback",
-    label: "Rewrite the first line when the upstream refuses it (403)",
-    labels: {
-      zh: "被上游拒绝时改写首行（403 时兜底重发）",
-      "zh-TW": "被上游拒絕時改寫首行（403 時兜底重發）",
-    },
-    default: true,
-    placement: "top",
-  }),
-  Object.freeze({
-    key: "first_line_always",
-    label: "Rewrite the first line of every request",
-    labels: { zh: "每个请求都改写首行（文本在「选项」里）" },
-    default: false,
-    placement: "top",
-    confirm: "Every request will have its system prompt's first line replaced, including the ones that would work as they are.",
-    confirms: {
-      zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
-    },
-  }),
-  Object.freeze({
-    key: "clean_shell_fallback",
-    label: "Strip unofficial top-level fields on 403 (L4 fallback)",
-    labels: {
-      zh: "403 时剥离非官方外壳字段（L4 兜底）",
-      "zh-TW": "403 時剝離非官方外殼欄位（L4 兜底）",
-    },
-    default: true,
-    placement: "top",
-  }),
-  Object.freeze({
-    key: "scrub_identity_fallback",
-    label: "Scrub third-party identity terms on 403 (L5 fallback)",
-    labels: {
-      zh: "403 时清洗折叠文本身份词（L5 兜底）",
-      "zh-TW": "403 時清洗折疊文本身份詞（L5 兜底）",
-    },
-    default: true,
-    placement: "top",
-  }),
-  Object.freeze({
-    key: "marvis_envelope_fallback",
-    label: "Normalize envelope & anchor system on 403 (L5b)",
-    labels: {
-      zh: "403 时启用官方信封兜底（L5b）",
-      "zh-TW": "403 時啟用官方信封兜底（L5b）",
-    },
-    default: true,
-    placement: "top",
-  }),
-])
-
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
  *

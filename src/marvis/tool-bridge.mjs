@@ -1099,7 +1099,8 @@ function findToolCallEnd(str, isFinal, activeDelim = XML_DELIMITERS[0], delimite
         const jsonText = str.slice(jsonStart, j)
         let k = j
         while (k < str.length && /\s/.test(str[k])) k += 1
-        if (k >= str.length) return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
+        // 2027-01-02 实测：hy4 等模型常省掉 </tool_call> 闭标签，JSON 已闭合就按完整调用处理
+        if (k >= str.length) return isFinal ? { kind: "complete", jsonText, endIdx: str.length } : { kind: "incomplete" }
         const tail = str.slice(k)
         const tailLower = tail.toLowerCase()
         if (

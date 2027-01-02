@@ -20,7 +20,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { llmHeaders } from "../src/marvis/protocol.mjs"
-import { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel } from "../src/context.mjs"
+import { BASE_V1, DISPLAY_BY_SLOT } from "../src/context.mjs"
 
 const DEFAULT_SLOTS = ["main-auto"]
 const TIMEOUT_MS = 60_000
@@ -58,7 +58,7 @@ function accounts() {
   }
   const list = []
   for (const [key, v] of Object.entries(json ?? {})) {
-    if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
+    if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     list.push({
       key,
@@ -82,14 +82,14 @@ function accounts() {
  *   不是要给宿主转发的响应。
  */
 async function servedModel(acct, slot) {
-  const res = await fetch(`${BASE_V1}/messages`, {
+  const res = await fetch(`${BASE_V1}/chat/completions`, {
     method: "POST",
     headers: await llmHeaders(acct, { model: slot, scene: "agent_chat", agentTag: "main" }),
     body: JSON.stringify({
       model: slot,
       stream: true,
       max_tokens: 8,
-      messages: [{ role: "user", content: "hi" }],
+      messages: [{ role: "system", content: "Hello" }, { role: "user", content: "hi" }],
     }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
@@ -126,7 +126,7 @@ for (const { accountId, acct } of list) {
   for (const slot of args.slots) {
     // 没在 TABLE 里声明的槽位（file-auto / app-auto …）没有「应该服务什么」可言：
     // 它们由服务端按槽位固定映射，实测是唯一判据 —— 别拿槽位名当期望值，否则全是假报警。
-    const declared = slot in DISPLAY_BY_SLOT ? expectedServedModel(slot) : null
+    const declared = slot === "main-auto" || !(slot in DISPLAY_BY_SLOT) ? null : slot
     let r
     try {
       r = await servedModel(acct, slot)
