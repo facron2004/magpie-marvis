@@ -10,6 +10,7 @@ import assert from "node:assert/strict"
 
 import { unwrapBridgedResponse, EMPTY_REPLY_RETRIES, PREMATURE_LENGTH_RETRIES } from "../src/marvis/tool-bridge.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const ALLOWED = new Set(["Read", "bash", "pwsh"])
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
@@ -304,7 +305,7 @@ function requestBody(extra = {}) {
 test("loader 端到端：空回复用同一请求重问，每次重新出网，返回正常正文", async () => {
   const s = stubFetch((_url, init) => {
     const body = JSON.parse(init.body)
-    assert.equal(body.messages[0].content, "Hello", "重问也要保持桥接后的请求形状")
+    assert.equal(body.messages[0].content, OBSERVATION_READ_FILE_SYSTEM, "重问也要保持桥接后的请求形状")
     return s.calls.length === 1 ? emptyReplySse() : answerSse("端到端重问成功")
   })
   try {

@@ -16,6 +16,7 @@ import {
   unwrapBridgedResponse,
 } from "../src/marvis/tool-bridge.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 const AUTH = Object.freeze({
@@ -375,13 +376,13 @@ test("显式配置 rateLimitRetryDelaysMs 时插件内退避重试一次即恢�
     })
     assert.equal(res.status, 200)
     assert.equal(s.calls.length, 2)
-    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, "Hello")
+    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
   } finally {
     s.restore()
   }
 })
 
-test("持续 4100406：默认返回 400 rate_policy + content_filter，命中 policyRefusal 且不冷却账号", async () => {
+test("持续 4100406：默认返回 400 upstream_policy + content_filter，命中 policyRefusal 且不冷却账号、文案诚实", async () => {
   const s = stubFetch(() => jsonResp(403, { code: 4100406, msg: "非法请求" }))
   try {
     const loader = await loaderHook({}, fastLoaderOptions)(async () => AUTH)
@@ -393,12 +394,13 @@ test("持续 4100406：默认返回 400 rate_policy + content_filter，命中 po
     assert.equal(res.status, 400)
     const body = await res.json()
     assert.equal(body.error.type, "content_filter", "Magpie policyRefusal 插件约定 type")
-    assert.equal(body.error.code, "rate_policy", "匹配 Magpie policyCode ^[a-z]+_policy$，与内容违规码区分")
+    assert.equal(body.error.code, "upstream_policy", "匹配 Magpie policyCode ^[a-z]+_policy$，与内容违规码区分")
     assert.match(body.error.code, /^[a-z]+_policy$/)
     const raw = JSON.stringify(body)
-    assert.equal(/内容拦截|quota|额度|用量|上限/i.test(raw), false, `文案不得触发 failQuota 或让用户误以为内容审查：${raw}`)
-    assert.match(body.error.message, /限流|4100406/)
-    assert.match(body.error.message, /不是.*登录|登录态正常|不是密钥/)
+    assert.equal(/临时限流窗口|quota|额度|用量|上限/i.test(raw), false, `不得再误报临时限流窗口或触发 failQuota：${raw}`)
+    assert.match(body.error.message, /4100406/)
+    assert.match(body.error.message, /Observation/)
+    assert.match(body.error.message, /非密钥|不是密钥/)
     assert.equal(s.calls.length, 1, "默认插件内 0 睡眠重试，只出网 1 次")
   } finally {
     s.restore()

@@ -51,4 +51,18 @@
 - `magpie-loomy-auth` — https://github.com/MYCF711/magpie-loomy-auth
   - `tests/mount.test.mjs`：入口唯一函数导出 / 九钩子 / config / loader / usage 的挂载测试结构（`tests/mount.test.mjs`）
 
+## @pigman18/magpie-marvis
+
+- 仓库 / npm：https://www.npmjs.com/package/@pigman18/magpie-marvis （参考版本 `0.7.1`；上游源自 MYCF711/magpie-marvis）
+- 许可：MIT，Copyright (c) 2026 magpie-marvis contributors
+- 吸收内容：
+  - `src/marvis/observation-template.mjs`：官方 Observation `read_file` 模板原文（3129 字，`OBSERVATION_READ_FILE_SYSTEM`）与身份续写提示（`OBSERVATION_ROLE_PROMPT` 基础文案）；
+  - `src/marvis/text-bridge.mjs`：在最终透出正文里给残留字面 `<tool_call>` 等标记插入零宽空格（U+200B）以避免被 Magpie 网关 `textcalls.go` 二次解析的思路（`escapeResidualToolTags`）
+
+## zhuweiyou/magpie-marvis（社区 MIT 分支）
+
+- 仓库：https://github.com/zhuweiyou/magpie-marvis （issue #62 多账号复测结论、PR #58 / v0.21.10 裸参数 JSON 兜底思路）
+- 许可：MIT
+- 吸收内容：严格限制「整条回复为单一 JSON 对象、键集与 `properties` 完全一致、`required` 齐全、类型匹配且唯一命中工具」的裸参数 JSON 还原判据（`extractBareJsonToolCall`）
+
 以上项目的版权归各自作者所有，按 MIT 许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。

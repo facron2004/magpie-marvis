@@ -13,6 +13,7 @@ import assert from "node:assert/strict"
 
 import { loaderHook, DEFAULT_MODEL, withSystemFoldedIntoUser } from "../src/hooks/loader.mjs"
 import { DISPLAY_BY_SLOT, MODEL_ALIASES, isUnavailableModel } from "../src/context.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -158,7 +159,7 @@ test("显示名 deepseek-v4-1-flash-261017 → 归一成 main-auto 并套用 Hel
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.model, "main-auto", "上游只认槽位名")
     assert.equal(sent.messages[0].role, "system")
-    assert.equal(sent.messages[0].content, "Hello")
+    assert.equal(sent.messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
   } finally {
     s.restore()
   }
@@ -241,7 +242,7 @@ test("Hello 桥接：原 system 折进首条 user，上游看到 system=Hello �
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 200)
     const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.messages[0].content, "Hello")
+    assert.equal(sent.messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
     assert.equal(sent.messages.length, 2)
     assert.match(sent.messages[1].content, /\[System Instructions\]\nYou are a cat\. End with meow\.\n\[\/System Instructions\]/)
     assert.match(sent.messages[1].content, /1\+1\?/)
@@ -281,7 +282,7 @@ test("Hello 桥接：tools 移除、工具目录进 user、<tool_call> 响应还
     assert.equal(res.status, 200)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal("tools" in sent, false)
-    assert.equal(sent.messages[0].content, "Hello")
+    assert.equal(sent.messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
     assert.match(sent.messages[1].content, /\[Tool Definitions\]/)
     assert.match(sent.messages[1].content, /"name":"bash"/)
     const out = await res.json()
