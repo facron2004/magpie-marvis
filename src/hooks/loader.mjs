@@ -1,14 +1,16 @@
 // ④ auth.loader —— 接管所有出站请求
 //
 // 2027-01-02 上游 `/v1/chat/completions` 实测规则：
-//   · `system` 只接受字面量 `Hello`（或完整官方模板），其他任何 system 一律 403 / 4100406
+//   · `system` 只接受上游白名单内的官方模板（18:40 起 `Hello` 已全量失效 4100406，当前仅官方 Observation `read_file`
+//     模板原文 3129 字放行；web_fetch 等其余 4 个 Observation 模板同样 4100406），非空 `tools` 字段一律 403 / 4100406
 //   · 任何非空 `tools` 字段 → 403 / 4100406
 //   · 其余 OpenAI 字段（stream / stream_options / reasoning_effort / temperature / metadata …）放行
 //
 // 因此每个 chat 请求出网前统一走文本桥接：
-//   · `system` 固定为 `Hello`；调用方 system / developer 文本与完整工具目录折进首条 user 消息；
+//   · `system` 逐字放官方 Observation `read_file` 模板；调用方 system / developer 文本与完整工具目录折进稳定首条 user 前缀；
+//   · 末条 user 末尾追加「下游 Agent（任务执行者）」身份续写，避免模型顺着模板输出 should_compress JSON；
 //   · 历史 assistant.tool_calls 与 role:tool 摊平成文本；tools / tool_choice 等字段移除；
-//   · 响应侧把 `<tool_call>{...}</tool_call>`（含未闭合块）还原成标准 OpenAI tool_calls。
+//   · 响应侧把工具调用文本还原成标准 OpenAI tool_calls（含参数解包、多 invoke 拆分、裸 JSON 严格兜底与去重防泄漏）。
 //
 // 鉴权头每请求现签 uskey；成功响应不在 fetch 里读流（读了就是「只有第一段就结束」）。
 
@@ -17,6 +19,7 @@ import { llmHeaders } from "../marvis/protocol.mjs"
 import { describeDevice } from "../marvis/fingerprint.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withOfficialBridge, unwrapBridgedResponse } from "../marvis/tool-bridge.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../marvis/observation-template.mjs"
 import {
   appendSystemBlockToUserMessage,
   mergeAdjacentUserTurns,
@@ -48,9 +51,9 @@ const CONTEXT_LIMIT = /3000100|max input token/i
 const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
 
 /**
- * 请求形状已按 Hello + 无 tools 桥接后仍返回 4100406：实测是账号级限流/临时风控（连 hi 也回它），不是内容审查。
- * 默认不在插件内叠睡眠重试：上游 0.15s 秒拒，窗口本身可持续数十分钟，内层睡眠只会拖慢首错时间并持续戳风控桶。
- * 重试/换成员切换交给 Magpie 的 policyRefusal 路由语义（failRefused、不冷却账号）。确需插件内重试可用 options.rateLimitRetryDelaysMs 显式开启。
+ * 请求形状已按官方模板桥接后仍返回 4100406：上游按请求形状白名单/上下文风控拒收。
+ * 默认不在插件内叠睡眠重试：上游 0.15s 秒拒，重试同一被拒形状没有意义，只会拖慢首错时间并持续撞风控。
+ * 交给 Magpie 的 policyRefusal 路由语义（failRefused、不冷却账号，分组直接切下一成员）。确需插件内重试可用 options.rateLimitRetryDelaysMs 显式开启。
  */
 const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
 /**
@@ -59,9 +62,10 @@ const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
  */
 const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400])
 
-const RATE_LIMIT_4100406_HINT =
-  "腾讯 Marvis 上游临时限流/风控窗口（上游码 4100406）：这是账号级临时限流，不是密钥失效，也不是你的提示词内容违规。" +
-  "当前请求已满足 Hello 桥接形状仍被上游窗口拦截；在路由组中 Magpie 会立即切换其他成员，单独使用该模型时请稍等窗口恢复后再试。"
+const UPSTREAM_4100406_HINT =
+  "腾讯 Marvis 上游拒绝了本次请求（上游码 4100406，非密钥/登录失效）：插件已按当前实测规则改写" +
+  "（system 逐字使用官方 Observation read_file 模板、末条 user 追加身份续写、不带原生 tools），仍被拒说明上游白名单可能再次调整，" +
+  "或本次上下文触发了上游内容/风控校验。账号未被冷却；在路由组中 Magpie 会自动切换其他成员，单独使用该模型时请稍后重试、精简上下文或换其他模型槽位。"
 
 function isUpstream4100406(text) {
   const s = String(text ?? "")
@@ -86,20 +90,17 @@ function isTransientNetworkError(err) {
  */
 const LARGE_CONTEXT_MODEL = "deepseek-v4-pro-external"
 
-/** 2027-01-02 起上游唯一接受的短 system 字面量（其余 system 全部 4100406） */
-const HELLO_SYSTEM = "Hello"
-
 /** 剥离宿主/调用方 SDK 可能透传进来的第三方客户端请求头，保留 Marvis 自身 `llmHeaders` */
 const THIRD_PARTY_CLIENT_HEADER =
   /^(?:anthropic-|openai-|x-stainless-|x-api-key$|x-app$|x-client-|http-referer$|referer$|x-title$|x-claude-|x-opencode-|x-cursor-|x-codex-)/i
 
 /**
  * 上游拒绝请求时的统一提示（本插件自己的 403 文案，不发给上游）。
- * 请求已按 2027-01-02 的规则改写（system 固定 Hello、tools 折成文本）。
+ * 请求已按当前实测规则改写（system 固定官方 Observation read_file 模板、tools 折成文本）。
  */
 const CONTENT_FILTER_HINT =
   "上游拒绝了本次请求（403 / 4100406 非法请求，不是密钥或登录问题）。" +
-  "插件已按当前规则改写（system 固定 Hello、工具定义折成文本）；仍被拒可能是上游规则又变了，或本次上下文触发了内容拦截。" +
+  "插件已按当前规则改写（官方 Observation read_file 模板、工具定义折成文本）；仍被拒可能是上游模板白名单又变了，或本次上下文触发了内容拦截。" +
   "还是失败可把 system 首行与工具数量带到 QQ 群 451129479 反馈。"
 
 /** 请求头构造失败（uskey 现签）—— 与「连不上上游」不是一类故障，别混成同一个 503 */
@@ -675,15 +676,16 @@ export function loaderHook(input, options = {}) {
                 throw err
               }
 
-              // 2027-01-02 上游：/v1/chat/completions 拒绝任何非空 tools，system 只放行字面量 Hello。
-              // 统一走文本桥接：system 固定 Hello，原 system + 工具目录折进首条 user，
-              // 历史 tool_calls / tool 结果摊平成文本；响应侧再还原 <tool_call>。
-              // 自定义上游按 OpenAI 兼容惯例原样转发（保留原生 system / tools），
-              // 只有官方直连网关才套 Hello 文本桥接。
+              // 2027-01-02 18:40 起上游：/v1/chat/completions 拒绝任何非空 tools，Hello 也失效 4100406；
+              // 当前仅官方 Observation read_file 模板原文（3129 字）放行。
+              // 统一走 Observation 文本桥接：system 逐字放 read_file 模板，原 system + 工具目录放稳定首条 user 前缀，
+              // 末条 user 末尾加身份续写；历史 tool_calls / tool 结果摊平成文本；响应侧再还原标准 tool_calls。
+              // 自定义上游按 OpenAI 兼容惯例原样转发（保留原生 system / tools），只有官方直连网关才套模板文本桥接。
               if (!upstream.enabled) {
                 const bridgeRes = withOfficialBridge(json, {
                   endpointPath,
-                  officialPrefix: HELLO_SYSTEM,
+                  officialPrefix: OBSERVATION_READ_FILE_SYSTEM,
+                  observation: true,
                 })
                 if (bridgeRes.changed) {
                   json = bridgeRes.json
@@ -724,7 +726,19 @@ export function loaderHook(input, options = {}) {
             tools: upfrontBridgeTools,
             maxTokens,
             cleanMalformedToolText: true,
-            retry: () => callUpstream(payload),
+            escapeResidualToolTags: true,
+            fallbackModel: "deepseek-v4-flash-official",
+            retry: (info) => {
+              let nextPayload = payload
+              if (info?.modelOverride && typeof payload === "string") {
+                try {
+                  nextPayload = JSON.stringify({ ...JSON.parse(payload), model: info.modelOverride })
+                } catch {
+                  nextPayload = payload
+                }
+              }
+              return callUpstream(nextPayload)
+            },
           }
         }
         const respondOk = (okRes) => {
@@ -793,12 +807,9 @@ export function loaderHook(input, options = {}) {
         if (!upstream.enabled && RISK_BLOCK.test(text)) {
           return riskBlockedResponse(text, creds)
         }
-        // 4100406「非法请求」在 Hello + 无 tools 桥接形状下实测为账号级上游临时限流窗口（可持续数十分钟）。
-        // 本机 Magpie 路由日志实测对比：
-        //   · 回 429 failRate 会进 rateRest 冷却梯度，单模型 8 次 tries 空转 ~56s 仍失败；
-        //   · 回 400 + type:"content_filter" + code:"rate_policy"（命中 Magpie policyCode ^[a-z]+_policy$ 与 content_filter 约定）
-        //     走 policyRefusal → failRefused、By:"off"、Rest:nil（不冷却账号、不计失败）：路由组只问本插件 1 次即切下一成员，
-        //     单模型也快速返回不空转（对比原 code:"content_filtered" 不在 filterReasons 内，只落 failOther 无分组切换语义）。
+        // 4100406「非法请求」在官方模板 + 无 tools 桥接形状下仍出现 = 上游模板白名单再次调整或上下文被拒。
+        // 走 Magpie policyRefusal（400 + type:"content_filter" + code:"upstream_policy" 匹配 ^[a-z]+_policy$）：
+        // failRefused、By:"off"、Rest:nil（不冷却账号、不计失败），路由组只问本插件 1 次即切下一成员，单模型快速返回不空转。
         // 插件内默认不叠睡眠重试；仅当显式传了 options.rateLimitRetryDelaysMs 才先退避重试。
         if (!upstream.enabled && response.status === 403 && isUpstream4100406(text)) {
           for (const rawDelay of rateLimitRetryDelays) {
@@ -831,7 +842,7 @@ export function loaderHook(input, options = {}) {
             if (!(response.status === 403 && isUpstream4100406(text))) break
           }
           if (response.status === 403 && isUpstream4100406(text)) {
-            return errorResponse(400, "rate_policy", RATE_LIMIT_4100406_HINT, {}, "content_filter")
+            return errorResponse(400, "upstream_policy", UPSTREAM_4100406_HINT, {}, "content_filter")
           }
         }
         // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。

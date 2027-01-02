@@ -34,6 +34,7 @@ import {
 import { resetQimeiOnlineCache } from "../src/marvis/qimei-online.mjs"
 import { resetClientDeviceCache } from "../src/marvis/virtual-device.mjs"
 import { probeDeviceUsable, ensureLoginDeviceUsable } from "../src/marvis/login.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const OAUTH_PATH = "/marvis_client_login/marvis_oauth"
 const CODE = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
@@ -340,7 +341,11 @@ test("无客户端设备：虚拟 guid 登录后 await ensureQimei36Online 注�
   assert.match(ext.uskey, /^CsDVDCER/)
   const probeBody = JSON.parse(probeReq.body)
   assert.equal(probeBody.model, "main-auto")
-  assert.deepEqual(probeBody.messages[0], { role: "system", content: "Hello" }, "system 必须是当前上游唯一放行的 Hello")
+  assert.deepEqual(
+    probeBody.messages[0],
+    { role: "system", content: OBSERVATION_READ_FILE_SYSTEM },
+    "system 必须是当前上游放行的官方 Observation(read_file) 模板（Hello 已失效）",
+  )
   assert.equal(probeBody.tools, undefined, "探测请求不能带 tools")
   assert.equal(probeBody.stream, false)
 

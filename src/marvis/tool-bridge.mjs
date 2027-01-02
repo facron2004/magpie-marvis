@@ -18,6 +18,7 @@
 
 import { randomUUID } from "node:crypto"
 import { OFFICIAL_SYSTEM_PREFIX, officialSystemPromptFor } from "./official-system.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM, OBSERVATION_ROLE_PROMPT } from "./observation-template.mjs"
 import {
   endpointPathOf,
   mergeAdjacentUserTurns,
@@ -37,6 +38,7 @@ const MAX_PENDING_TAG_CHARS = 512 * 1024
 const XML_DELIMITERS = Object.freeze([
   Object.freeze({ open: OPEN_TAG, openLower: OPEN_TAG_LOWER, closeLower: CLOSE_TAG_LOWER, closeLen: CLOSE_TAG.length }),
 ])
+const XML_NOUNDER_DELIM = Object.freeze({ open: "<toolcall>", openLower: "<toolcall>", closeLower: "</toolcall>", closeLen: 11 })
 const NATIVE_DELIMITERS = Object.freeze([
   Object.freeze({
     open: NATIVE_FENCE_OPEN,
@@ -260,10 +262,13 @@ export function withOfficialBridge(json, options = {}) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
   }
+  const observation = options.observation === true
   const prefix =
     typeof options.officialPrefix === "string" && options.officialPrefix.trim()
       ? options.officialPrefix
-      : OFFICIAL_SYSTEM_PREFIX
+      : observation
+        ? OBSERVATION_READ_FILE_SYSTEM
+        : OFFICIAL_SYSTEM_PREFIX
   const preserveSystemRole = options.preserveSystemRole === true
   const endpointPath = endpointPathOf(options)
   const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
@@ -392,22 +397,64 @@ export function withOfficialBridge(json, options = {}) {
     if (catalogBlock) {
       userPrefixParts.push(catalogBlock.text)
     }
-    if (userPrefixParts.length > 0) {
+    if (observation && !isMessagesEndpoint) {
+      // Observation read_file 契约（2027-01-02 18:40+ 实测放行）：
+      // · system 逐字放 3129 字 read_file 模板（调用方 system 一律折进 user，不改模板一个字）；
+      // · 工具目录 + 调用方 system 放稳定首条 user 前缀（跨轮前缀一致，保 prompt cache 命中）；
+      // · 末条 user 末尾追加 OBSERVATION_ROLE_PROMPT 身份续写（防止模型顺着模板回 should_compress JSON）。
       const prefixText = userPrefixParts.join("\n\n")
-      const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
-      if (firstUserIdx >= 0) {
+      if (prefixText) {
+        const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
         processedMsgs = [...processedMsgs]
-        processedMsgs[firstUserIdx] = {
-          ...processedMsgs[firstUserIdx],
-          content: prependTextToContent(processedMsgs[firstUserIdx].content, prefixText),
+        if (firstUserIdx >= 0) {
+          processedMsgs[firstUserIdx] = {
+            ...processedMsgs[firstUserIdx],
+            content: prependTextToContent(processedMsgs[firstUserIdx].content, prefixText),
+          }
+        } else {
+          processedMsgs.unshift({ role: "user", content: prefixText })
+        }
+        changed = true
+      }
+      processedMsgs = [...processedMsgs]
+      let lastUserIdx = -1
+      for (let i = processedMsgs.length - 1; i >= 0; i -= 1) {
+        if (processedMsgs[i]?.role === "user") {
+          lastUserIdx = i
+          break
+        }
+      }
+      if (lastUserIdx >= 0 && lastUserIdx === processedMsgs.length - 1) {
+        processedMsgs[lastUserIdx] = {
+          ...processedMsgs[lastUserIdx],
+          content: appendTextToContent(processedMsgs[lastUserIdx].content, OBSERVATION_ROLE_PROMPT),
         }
       } else {
-        processedMsgs = [{ role: "user", content: prefixText }, ...processedMsgs]
+        processedMsgs.push({ role: "user", content: OBSERVATION_ROLE_PROMPT })
       }
       changed = true
+      // system 在下方统一放入 [system, ...processedMsgs]
+    } else {
+      if (userPrefixParts.length > 0) {
+        const prefixText = userPrefixParts.join("\n\n")
+        const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
+        if (firstUserIdx >= 0) {
+          processedMsgs = [...processedMsgs]
+          processedMsgs[firstUserIdx] = {
+            ...processedMsgs[firstUserIdx],
+            content: prependTextToContent(processedMsgs[firstUserIdx].content, prefixText),
+          }
+        } else {
+          processedMsgs = [{ role: "user", content: prefixText }, ...processedMsgs]
+        }
+        changed = true
+      }
     }
 
-    if (isMessagesEndpoint) {
+    if (observation && !isMessagesEndpoint) {
+      // targetSystem 逐字等于模板原文（prefix 即 OBSERVATION_READ_FILE_SYSTEM）
+      processedMsgs = [{ role: "system", content: prefix }, ...processedMsgs]
+    } else if (isMessagesEndpoint) {
       const targetSystem =
         preserveSystemRole && collectedSystem.length > 0
           ? `${prefix}\n\n${collectedSystem.join("\n\n")}`
@@ -1438,8 +1485,8 @@ function schemaMapNamesSet(schemaMap) {
 // DSML 标签用全角竖线：<｜｜DSML｜｜ calls> / </｜｜DSML｜｜ parameter>；
 // 有些模型写成半角 <|DSML|calls>，一并兼容。
 const DSML = "[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}"
-const TOOL_OPEN_SRC = "<tool_call\\b[^>]*>"
-const TOOL_CLOSE_SRC = "<\\/tool_call\\s*>"
+const TOOL_OPEN_SRC = "<tool_?call\\b[^>]*>"
+const TOOL_CLOSE_SRC = "<\\/tool_?call\\s*>"
 const DSML_TAG_SRC = `<\\/?${DSML}[^>]*>`
 const DSML_CALLS_CLOSE_SRC = `<\\/${DSML}\\s*calls\\s*>`
 const DSML_INVOKE_OPEN_SRC = `<${DSML}\\s*invoke\\b[^>]*>`
@@ -1738,11 +1785,17 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
   if (typeof input !== "string" || !input) return emptyResult
   const allowedActive = allowedToolNames instanceof Set && allowedToolNames.size > 0
   if (!allowedActive) return { content: input, calls: [], unparsedToolBlocks: 0, strippedUnparsed: false }
+  // 严格裸参数 JSON 兜底：整条回复必须就是一个合法 JSON 对象，键集与某个白名单工具的 properties 完全一致、
+  // required 齐全、类型匹配且唯一命中一个工具时才还原（普通 JSON 回答/多工具同 schema 绝不误伤）。
+  if (options.allowBareJsonToolCall === true || options.cleanMalformedToolText === true) {
+    const bare = bridgeExtractBareJsonToolCall(input, allowedToolNames, options.tools)
+    if (bare) return { content: "", calls: [bare], unparsedToolBlocks: 0, strippedUnparsed: false }
+  }
   const isNative = options.format === "native"
   const cleanMalformed = options.cleanMalformedToolText === true
   const nativeFenceTest = isNative && /```action_json/i.test(input)
   if (!/</.test(input) && !nativeFenceTest && !/\[tool call/i.test(input)) return emptyResult
-  if (!/tool[ _]call|parameter|<[｜|]|<\/[｜|]|```action_json|<invoke\b/i.test(input)) return emptyResult
+  if (!/tool[ _]?call|parameter|<[｜|]|<\/[｜|]|```action_json|<invoke\b/i.test(input)) return emptyResult
 
   const schemaMap = bridgeToolSchemaMap(options.tools)
   const calls = []
@@ -1820,7 +1873,7 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
           }
         }
       }
-    } else if (/^<tool_call\b/i.test(tag)) {
+    } else if (/^<tool_?call\b/i.test(tag)) {
       const attrName = bridgeAttrValue(tag, "name")
       const rest = input.slice(end)
       const lead = rest.match(/^\s*/)?.[0].length ?? 0
@@ -1835,7 +1888,8 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
         let endAbs
         let bodyText
         if (after.startsWith("{")) {
-          const m = findToolCallEnd(rest, true, XML_DELIMITERS[0], XML_DELIMITERS)
+          const activeDelim = /^<toolcall\b/i.test(tag) ? XML_NOUNDER_DELIM : XML_DELIMITERS[0]
+          const m = findToolCallEnd(rest, true, activeDelim, [activeDelim])
           if (m.kind === "nested") {
             // 例如 "Remember to use <tool_call> tags.\n<tool_call>{...}"：先保留纯文本提及
             out += input.slice(last, end + m.nextOpenIdx)
@@ -1933,7 +1987,7 @@ function parseBridgedContent(input, allowedToolNames, options = {}) {
         strip = cleanMalformed || Boolean(attrName)
         if (cleanMalformed && strip && body.trim()) strippedUnparsed = true
       }
-    } else if (/^<\/invoke\s*>$/i.test(tag) || /^<\/tool_call\s*>$/i.test(tag)) {
+    } else if (/^<\/invoke\s*>$/i.test(tag) || /^<\/tool_?call\s*>$/i.test(tag)) {
       // 游离的闭合标签：剥掉
       end = start + tag.length
       strip = true
@@ -2006,6 +2060,82 @@ function bridgeFilterNewParsedCalls(calls, existingSignatures) {
 
 const MALFORMED_TOOL_FALLBACK_TEXT =
   "[Marvis 桥接提示：模型本轮输出的工具调用文本格式不完整，未能安全解析执行；请重试本次操作或换个说法。]"
+const COMPRESSOR_FALLBACK_TEXT =
+  "[上游把请求路由到了文本压缩槽位而未给出任务回答，插件已拦截内部压缩结果；请重试一次或改用固定模型（如 Deepseek V4.1 Flash 1214 / Hy 4）。]"
+
+function bridgeMatchesSchemaType(value, prop) {
+  if (!prop || typeof prop !== "object") return true
+  const types = Array.isArray(prop.type) ? prop.type : typeof prop.type === "string" && prop.type ? [prop.type] : []
+  if (types.length === 0) return true
+  return types.some((t) => {
+    if (t === "string") return typeof value === "string"
+    if (t === "number") return typeof value === "number" && Number.isFinite(value)
+    if (t === "integer") return typeof value === "number" && Number.isInteger(value)
+    if (t === "boolean") return typeof value === "boolean"
+    if (t === "array") return Array.isArray(value)
+    if (t === "object") return value !== null && typeof value === "object" && !Array.isArray(value)
+    if (t === "null") return value === null
+    return true
+  })
+}
+
+/** 整条回复为裸参数 JSON 时按唯一 schema 精确匹配还原（白名单内工具，键集与类型完全一致才命中） */
+function bridgeExtractBareJsonToolCall(input, allowedToolNames, tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return null
+  const s = String(input ?? "").trim()
+  if (!s.startsWith("{") || !s.endsWith("}") || s.length < 2) return null
+  let parsed
+  try {
+    parsed = JSON.parse(s)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const keys = Object.keys(parsed)
+  if (keys.length === 0) return null
+  const matchedNames = new Set()
+  for (const tool of tools) {
+    const def = toolDefinitionOf(tool)
+    if (!def || !allowedToolNames.has(def.name)) continue
+    const schema = def.parameters && typeof def.parameters === "object" ? def.parameters : {}
+    const props = schema.properties && typeof schema.properties === "object" ? schema.properties : null
+    if (!props) continue
+    const propKeys = Object.keys(props)
+    if (propKeys.length !== keys.length || !keys.every((k) => Object.prototype.hasOwnProperty.call(props, k))) continue
+    const required = Array.isArray(schema.required) ? schema.required : []
+    if (!required.every((r) => Object.prototype.hasOwnProperty.call(parsed, r))) continue
+    if (!keys.every((k) => bridgeMatchesSchemaType(parsed[k], props[k]))) continue
+    matchedNames.add(def.name)
+  }
+  if (matchedNames.size !== 1) return null
+  const name = [...matchedNames][0]
+  return bridgeNormalizeCandidate({ name, arguments: JSON.stringify(parsed) }, allowedToolNames, bridgeToolSchemaMap(tools))
+}
+
+/** 检测模型顺着 Observation 模板输出的内部压缩器 JSON（{should_compress, refined_observation}） */
+function isCompressorJsonContent(text) {
+  const s = String(text ?? "").trim()
+  if (!s.startsWith("{") || !s.includes("should_compress") || !s.includes("refined_observation")) return false
+  const value = bridgeExtractJsonValue(s)
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      typeof value.should_compress === "boolean" &&
+      typeof value.refined_observation === "string",
+  )
+}
+
+// 与 Magpie 网关 internal/gateway/textcalls.go 的 textCallMarks / dsmlMark 对齐：
+// 已在桥接层还原完调用后，正文里剩下的是普通引用/示例（如 Markdown 教程里写 <tool_call>）。
+// Magpie 的二次解析不认 Markdown 围栏，会把示例当真调用执行或吞掉后文；插 U+200B 打断起始标记（人眼不可见）。
+const RESIDUAL_ESCAPABLE_RE = /<\/?(?:tool_?call|invoke\s+name=|function_calls\b|minimax:tool_call\b)|<[|｜]{1,2}\s*DSML/gi
+
+function escapeResidualToolMarkup(text) {
+  const s = String(text ?? "")
+  if (!s.includes("<")) return s
+  return s.replace(RESIDUAL_ESCAPABLE_RE, (m) => `<\u200B${m.slice(1)}`)
+}
 
 /** 归一上游原生 tool_calls 的 arguments（解套娃 / 二次字符串化），返回 OpenAI tool_call 对象数组 */
 function normalizeNativeToolCalls(nativeByIndex, allowedToolNames, schemaMap) {
@@ -2072,7 +2202,10 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
     format: options.format,
     tools: options.tools,
     cleanMalformedToolText: options.cleanMalformedToolText === true,
+    allowBareJsonToolCall: options.allowBareJsonToolCall === true,
   }
+  const escapeResidual = options.escapeResidualToolTags === true
+  const fallbackModel = typeof options.fallbackModel === "string" ? options.fallbackModel.trim() : ""
   const schemaMap = bridgeToolSchemaMap(options.tools)
   const retrySource = typeof options.retry === "function" ? options.retry : null
   const maxEmptyRetries = Number.isFinite(options.emptyReplyRetries)
@@ -2086,6 +2219,9 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
     : options.cleanMalformedToolText === true
       ? 1
       : 0
+  const maxCompressorRetries = Number.isFinite(options.compressorRetries)
+    ? Math.max(0, Math.trunc(options.compressorRetries))
+    : 1
   const retryDelayMs = Number.isFinite(options.retryDelayMs)
     ? Math.max(0, options.retryDelayMs)
     : BRIDGE_RETRY_DELAY_MS
@@ -2306,6 +2442,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
     let isLength = false
     let isFilter = false
     let unparsed = 0
+    let compressor = false
     for (const st of a.choices.values()) {
       const parsed = parseBridgedContent(st.content, allowed, parseOptions)
       const hasContent = parsed.content.trim().length > 0
@@ -2314,11 +2451,12 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       if (st.finishReason === "length") isLength = true
       if (st.finishReason === "filter") isFilter = true
       unparsed += parsed.unparsedToolBlocks || 0
+      if (!hasCalls && isCompressorJsonContent(st.content)) compressor = true
     }
     const empty = hasChoices && allEmpty && !isLength && !isFilter
     const premature = isLength && maxTokens > 0 && isPrematureLengthStop(a.usage, maxTokens)
     const malformed = allowed.size > 0 && unparsed > 0
-    return { empty, premature, malformed, streamErrored: Boolean(a.streamErrored) }
+    return { empty, premature, malformed, compressor, streamErrored: Boolean(a.streamErrored) }
   }
 
   function finalizeSse(controller, a) {
@@ -2340,8 +2478,10 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       const newCalls = bridgeFilterNewParsedCalls(calls, existingSignatures)
       let nextIdx = native.maxIndex + 1
       const hasCalls = nativeCalls.length > 0 || newCalls.length > 0
-      const outContent =
-        content || (parseOptions.cleanMalformedToolText && strippedUnparsed && !hasCalls ? MALFORMED_TOOL_FALLBACK_TEXT : content)
+      let outContent = content
+      if (!hasCalls && parseOptions.cleanMalformedToolText && isCompressorJsonContent(st.content)) outContent = COMPRESSOR_FALLBACK_TEXT
+      if (!outContent && parseOptions.cleanMalformedToolText && strippedUnparsed && !hasCalls) outContent = MALFORMED_TOOL_FALLBACK_TEXT
+      if (escapeResidual && outContent) outContent = escapeResidualToolMarkup(outContent)
       if (outContent) emitDelta(controller, cIdx, { content: outContent }, null)
       // 原生调用按各自 index 发聚合后的完整单帧（避免上游碎片里重复/缺 index）
       const nativeIndices = [...native.byIndex.keys()].sort((x, y) => x - y)
@@ -2418,8 +2558,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       }))
       const mergedToolCalls = [...nativeCalls, ...newToolCalls]
       const nativeChanged = JSON.stringify(existing) !== JSON.stringify(nativeCalls)
-      if (newCalls.length === 0 && !contentChanged && !nativeChanged) return choice
-      const finalContent =
+      let finalContent =
         content.length > 0
           ? content
           : parseOptions.cleanMalformedToolText && strippedUnparsed && mergedToolCalls.length === 0
@@ -2427,6 +2566,13 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
             : contentChanged || mergedToolCalls.length > 0
               ? null
               : msg.content
+      if (parseOptions.cleanMalformedToolText && mergedToolCalls.length === 0 && isCompressorJsonContent(originalContent)) {
+        finalContent = COMPRESSOR_FALLBACK_TEXT
+      }
+      if (escapeResidual && typeof finalContent === "string" && finalContent) {
+        finalContent = escapeResidualToolMarkup(finalContent)
+      }
+      if (newCalls.length === 0 && !contentChanged && !nativeChanged && finalContent === msg.content) return choice
       return {
         ...choice,
         finish_reason: mergedToolCalls.length > 0 && (newCalls.length > 0 || choice.finish_reason === "stop" || choice.finish_reason == null) ? "tool_calls" : choice.finish_reason,
@@ -2451,10 +2597,12 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
       let emptyUsed = 0
       let cutUsed = 0
       let malformedUsed = 0
+      let compressorUsed = 0
       while (retrySource) {
         const ev = evaluateAttempt(current)
         let kind = null
-        if (ev.empty && emptyUsed < maxEmptyRetries) kind = "empty"
+        if (ev.compressor && compressorUsed < maxCompressorRetries) kind = "compressor"
+        else if (ev.empty && emptyUsed < maxEmptyRetries) kind = "empty"
         else if ((ev.premature || ev.streamErrored) && cutUsed < maxCutRetries) kind = "cut"
         else if (ev.malformed && malformedUsed < maxMalformedRetries) kind = "malformed"
         if (!kind) break
@@ -2462,7 +2610,10 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
         if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
         let nextRes = null
         try {
-          nextRes = await retrySource()
+          nextRes = await retrySource({
+            kind,
+            modelOverride: kind === "compressor" && fallbackModel ? fallbackModel : undefined,
+          })
         } catch {
           nextRes = null
         }
@@ -2477,6 +2628,7 @@ export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
         }
         if (kind === "empty") emptyUsed += 1
         else if (kind === "cut") cutUsed += 1
+        else if (kind === "compressor") compressorUsed += 1
         else malformedUsed += 1
         mode = null
         rawBuffer = ""

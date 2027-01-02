@@ -13,6 +13,7 @@ import assert from "node:assert/strict"
 
 import { loaderHook } from "../src/hooks/loader.mjs"
 import { withOfficialBridge, extractBridgedToolCalls, unwrapBridgedResponse } from "../src/marvis/tool-bridge.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -81,7 +82,7 @@ function upstream403() {
 test("loader 首跳即走 Hello 文本桥接：system=Hello、无 tools、工具目录与原 system 折进 user，流式还原 tool_calls", async () => {
   const s = stubFetch((_url, init) => {
     const body = JSON.parse(init.body)
-    if (body.messages?.[0]?.content !== "Hello") return upstream403()
+    if (body.messages?.[0]?.content !== OBSERVATION_READ_FILE_SYSTEM) return upstream403()
     if (Array.isArray(body.tools) && body.tools.length > 0) return upstream403()
     return sseResponse([
       'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Checking... <to"},"finish_reason":null}]}\n\n',
@@ -104,7 +105,7 @@ test("loader 首跳即走 Hello 文本桥接：system=Hello、无 tools、工具
 
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.messages[0].role, "system")
-    assert.equal(sent.messages[0].content, "Hello")
+    assert.equal(sent.messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
     assert.equal("tools" in sent, false)
     assert.equal("tool_choice" in sent, false)
     assert.equal("reasoning_effort" in sent, true, "其余官方字段保留")

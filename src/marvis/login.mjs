@@ -25,6 +25,7 @@ import { expiresAtOf, ttlFor } from "./expiry.mjs"
 import { clientDeviceGuid } from "./virtual-device.mjs"
 import { qimei36, warmClientQimei } from "./fingerprint.mjs"
 import { ensureQimei36Online } from "./qimei-online.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM, OBSERVATION_ROLE_PROMPT } from "./observation-template.mjs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 
@@ -563,12 +564,13 @@ export async function probeDeviceUsable(acct, opts = {}) {
   } catch (err) {
     return { ok: false, kind: "header", status: 0, text: String(err?.message ?? err).slice(0, 300) }
   }
-  // 与 loader 桥接后的真实请求同形：system 固定字面量 Hello、不带 tools、非流式
+  // 与 loader 桥接后的真实请求同形：system 固定官方 Observation(read_file) 模板、末条 user 带身份续写、不带 tools、非流式
+  // （2027-01-02 18:40 起 Hello 已全量 4100406，用旧 Hello 探针会把好设备误判为不可用）
   const body = JSON.stringify({
     model: DEFAULT_MODEL,
     messages: [
-      { role: "system", content: "Hello" },
-      { role: "user", content: "ping" },
+      { role: "system", content: OBSERVATION_READ_FILE_SYSTEM },
+      { role: "user", content: `ping\n\n${OBSERVATION_ROLE_PROMPT}` },
     ],
     max_tokens: 1,
     stream: false,

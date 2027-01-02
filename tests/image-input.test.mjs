@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { providerModels, staticModels } from "../src/context.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
 import { InvalidImageError, normalizeMessages } from "../src/marvis/images.mjs"
+import { OBSERVATION_READ_FILE_SYSTEM } from "../src/marvis/observation-template.mjs"
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zq3cAAAAASUVORK5CYII="
 const DATA_URI = `data:image/png;base64,${PNG}`
@@ -145,7 +146,7 @@ test("loader 将远程图片归一后再发聊天请求，并移除旧 content-l
     assert.equal(calls[1].url, CHAT_URL)
     const sent = JSON.parse(calls[1].init.body)
     assert.equal(sent.model, "main-auto")
-    assert.equal(sent.messages[0].content, "Hello")
+    assert.equal(sent.messages[0].content, OBSERVATION_READ_FILE_SYSTEM)
     assert.equal(sent.messages[1].content[0].image_url.url, DATA_URI)
     assert.equal(calls[1].init.headers["content-length"], undefined)
     assert.equal(calls[1].init.headers["Content-Length"], undefined)

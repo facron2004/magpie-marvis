@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.22 — 2027-01-02
+
+**修（上游晚间白名单再收紧导致 `Hello` 全量 `4100406`：改走官方 Observation `read_file` 模板 + 下游 Agent 身份续写；登录探针同步；`should_compress` / 裸 JSON / 网关二次解析防护；更正 0.3.19–0.3.21 把上游改规则误判为“限流窗口”的错误文案）**
+
+- **根因更正**：`4100406` 从 2027-01-02 18:40 起在本机持续出现、连最小 `"hi"` 也全灭（0.3.19–0.3.21 误判为“账号级临时限流窗口”，社区 `zhuweiyou/magpie-marvis#62` 证实 3 个不同账号在相近时间同时 `Hello` 全灭，20:00 CST 起全量复发）。上游 `/v1/chat/completions` 已不再放行 `system="Hello"`、`hello`、旧官方全量前缀，**当前仅逐字 3129 字的官方 Observation `read_file` 模板放行**（`web_fetch` / `read_text` / `shell_executor` / `python_executor` 其余 4 个 Observation 模板仍 4100406）
+- `src/marvis/observation-template.mjs`（新增，MIT 模板原文取自 `@pigman18/magpie-marvis@0.7.1`，`NOTICE.md` 已署名）：导出 `OBSERVATION_READ_FILE_SYSTEM`（精确 3129 字，测试锁死长度与逐字一致）与 `OBSERVATION_ROLE_PROMPT`（下游 Agent 任务执行者身份续写 + 禁 DSML/裸 JSON/Markdown 围栏约束，本机实测版）
+- `src/hooks/loader.mjs` 官方直连默认改走 Observation 文本桥接（`withOfficialBridge(json, { officialPrefix: OBSERVATION_READ_FILE_SYSTEM, observation: true })`）：`system` 逐字等于 `read_file` 模板原文（不拼入任何调用方文本）；调用方 `system`/`developer` 原文包在 `[System Instructions]` 与完整工具目录一起放进稳定首条 `user` 前缀（跨轮一致，保 prompt cache 命中，实测 `cached_tokens` 正常）；末条 `user` 末尾追加 `OBSERVATION_ROLE_PROMPT`（无工具轮次也追加，防止纯聊天回 `should_compress`）；移除 `tools`/`tool_choice`、保留 `stream_options`；自定义上游 `MARVIS_UPSTREAM_*` 仍原样转发不受影响
+- `src/marvis/login.mjs` 登录可用性探针 `probeDeviceUsable` 同步改用 `OBSERVATION_READ_FILE_SYSTEM` + 续写（原 `Hello` 探针会把好设备误判为 4100406 不可用导致拒绝保存新登录）；`scripts/probe-served-model.mjs` 同步改用新模板
+- `src/marvis/tool-bridge.mjs` 解析与防泄漏补强：① 兼容 `<toolcall>`（少下划线）与 `</toolcall>` 变体；② 新增严格裸参数 JSON 兜底（`allowBareJsonToolCall`，loader 已随 `cleanMalformedToolText` 开启）——仅在整条正文为单一合法 JSON 对象、键集与某白名单工具 `properties` 完全一致、`required` 齐全、值类型匹配 schema 且全工具表唯一命中 1 个名字时还原为调用，多键/缺键/错类型/同 schema 歧义一律不动原文（借鉴社区 PR #58 判据）；③ 检测模型误回的 `{should_compress, refined_observation}` 内部压缩器 JSON：自动用 `options.fallbackModel`（loader 传 `deepseek-v4-flash-official`）换槽重问最多 1 次（`compressorRetries` 可配），重问仍复发时拦截为可读提示，`retry` 回调新增可选 `{ kind, modelOverride }` 参数（旧无参回调不受影响），对外绝不吐出 `should_compress` 内部 JSON；④ 新增 `escapeResidualToolTags`（loader 已开启）：桥接还原完调用后正文里保留的说明性 `<tool_call>` / `<invoke name=` / DSML 标记插入零宽字符 U+200B——防 Magpie 网关自带 `internal/gateway/textcalls.go`（不认 Markdown 围栏）把文档示例二次解析成真实工具执行或吞掉后文
+- `4100406` 文案与码更正：桥接后仍回 `4100406` 时返回 `400` + `type: "content_filter"` + `code: "upstream_policy"`（保留命中 Magpie `policyRefusal`：`failRefused`、`Rest: nil`、不冷却账号、路由组切下一成员），删除误导性的“临时限流窗口 / 窗口恢复后再试”措辞，如实说明上游模板白名单调整或上下文风控/内容校验、非密钥失效；真 `permission_error` 仍走原 `403 content_filtered`
+- 回归与实测：新增 `tests/observation-bridge.test.mjs`（9 项），更新锁定 `Hello` 的旧测试断言；全量 **317 项（313 过、4 skip、0 失败）**、`check.mjs` 42/42、`pack --dry-run` 通过；真实账号经完整 `loaderHook` 端到端 5 项全 200（非流式带 system 对话 1.99s、并行 `read`+`grep` 2.09s 两个平铺参数 `tool_calls` 正文为 null、含 `arguments` 套娃坏历史的流式 `pwsh` 1.88s 单 `[DONE]` 零泄漏、`main-auto` 带工具 0.94s 200，`probeDeviceUsable` 返回 `200 accepted`）
+
 ## 0.3.21 — 2027-01-02
 
 **修（4100406 上游限流窗口改走 Magpie `policyRefusal` 语义：账号零冷却、路由组立即切换下一成员、单模型快速返回，不再走 429 `rateRest` 空转 56s）**
