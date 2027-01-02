@@ -1,16 +1,13 @@
-// ④ auth.loader —— 接管所有出站请求
+// ④ auth.loader —— 接管所有出站请求（官方网关双通道自适应）
 //
-// 2027-01-02 上游 `/v1/chat/completions` 实测规则：
-//   · `system` 只接受上游白名单内的官方模板（18:40 起 `Hello` 已全量失效 4100406，当前仅官方 Observation `read_file`
-//     模板原文 3129 字放行；web_fetch 等其余 4 个 Observation 模板同样 4100406），非空 `tools` 字段一律 403 / 4100406
-//   · 任何非空 `tools` 字段 → 403 / 4100406
-//   · 其余 OpenAI 字段（stream / stream_options / reasoning_effort / temperature / metadata …）放行
+// 2027-01-02 上游入口多次收紧（实测时间线）：
+//   · 12:07 起 `/v1/chat/completions` 放行 `system="Hello"`；18:40 `Hello` 灰度失效；20:00 全量 `Hello` 4100406；
+//   · 期间 Observation `read_file` 模板短暂放行，21:25「第五波」起 `/v1/chat/completions` 全形状 4100406；
+//   · 当前开放：`/v1/messages`（OpenAI body 形状）+ 内部槽 `qwen-memory-compression-int8` / `observation-compress-model` 原生 tools。
 //
-// 因此每个 chat 请求出网前统一走文本桥接：
-//   · `system` 逐字放官方 Observation `read_file` 模板；调用方 system / developer 文本与完整工具目录折进稳定首条 user 前缀；
-//   · 末条 user 末尾追加「下游 Agent（任务执行者）」身份续写，避免模型顺着模板输出 should_compress JSON；
-//   · 历史 assistant.tool_calls 与 role:tool 摊平成文本；tools / tool_choice 等字段移除；
-//   · 响应侧把工具调用文本还原成标准 OpenAI tool_calls（含参数解包、多 invoke 拆分、裸 JSON 严格兜底与去重防泄漏）。
+// 因此官方网关采用自适应双通道：
+//   · 通道 A `/v1/chat/completions` Observation 文本桥接（保留用户自选槽与长上下文，开放时优先）；
+//   · 通道 B `/v1/messages` 原生 `tools` 内部槽（A 回 4100406 时同请求无缝切换并记忆冷却期，A 恢复后自动切回）。
 //
 // 鉴权头每请求现签 uskey；成功响应不在 fetch 里读流（读了就是「只有第一段就结束」）。
 
@@ -20,6 +17,14 @@ import { describeDevice } from "../marvis/fingerprint.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withOfficialBridge, unwrapBridgedResponse } from "../marvis/tool-bridge.mjs"
 import { OBSERVATION_READ_FILE_SYSTEM } from "../marvis/observation-template.mjs"
+import {
+  NATIVE_MESSAGES_SLOTS,
+  prepareNativeMessagesBody,
+  normalizeNativeCompletionObject,
+  ensureSseDoneStream,
+  messagesCharCount,
+  isNativeContextOverflow,
+} from "../marvis/messages-lane.mjs"
 import {
   appendSystemBlockToUserMessage,
   mergeAdjacentUserTurns,
@@ -63,9 +68,16 @@ const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([])
 const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400])
 
 const UPSTREAM_4100406_HINT =
-  "腾讯 Marvis 上游拒绝了本次请求（上游码 4100406，非密钥/登录失效）：插件已按当前实测规则改写" +
-  "（system 逐字使用官方 Observation read_file 模板、末条 user 追加身份续写、不带原生 tools），仍被拒说明上游白名单可能再次调整，" +
-  "或本次上下文触发了上游内容/风控校验。账号未被冷却；在路由组中 Magpie 会自动切换其他成员，单独使用该模型时请稍后重试、精简上下文或换其他模型槽位。"
+  "腾讯 Marvis 上游两条直连通道均被拒（上游码 4100406，非密钥/登录失效）：/v1/chat/completions 模板桥接与 /v1/messages 原生通道" +
+  "本次都返回了 4100406，可能是上游临时收紧或调整模型准入。插件未冷却账号；在路由组中 Magpie 会自动切换其他成员，" +
+  "也可稍后重试或换其他模型槽位（插件会持续自动探测已恢复的通道）。"
+
+// 同时命中 Magpie tooLongRe（overflowed → 不冷却账号、retryable=false、DSH 收到 context_length_exceeded）与
+// DSH pi-ai isContextOverflow 正则；刻意避开 paceWords（try again / please wait / 限流 / 稍后重试 等）防止被误判成限流。
+const OVERFLOW_400_MESSAGE =
+  "This model's maximum context length is 256000 tokens on the current Marvis native lane; input exceeds the context window " +
+  "(context window is full). Reduce conversation history or compact context. " +
+  "当前上游可用通道上下文已满，请压缩或精简历史对话后继续（非密钥失效、非账号冷却）。"
 
 function isUpstream4100406(text) {
   const s = String(text ?? "")
@@ -480,6 +492,9 @@ export function loaderHook(input, options = {}) {
     const rateLimitRetryDelays = Array.isArray(options.rateLimitRetryDelaysMs)
       ? options.rateLimitRetryDelaysMs
       : RATE_4100406_DEFAULT_DELAYS_MS
+    /** 每个 loader 实例共享的自适应通道状态（生产 Magpie 缓存 loader 实例 → 跨请求记忆 chat 通道已关闭；测试各建各的实例互不污染） */
+    const laneState = { chatDeadUntil: 0 }
+    const laneCooldownMs = Number.isFinite(options.laneCooldownMs) ? Math.max(0, options.laneCooldownMs) : 10 * 60 * 1000
 
     return {
       baseURL: upstream.baseURL,
@@ -511,7 +526,7 @@ export function loaderHook(input, options = {}) {
          * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
          * 看起来像另一个故障，排查时会被带偏。
          */
-        const callUpstreamOnce = async (payload) => {
+        const callUpstreamOnce = async (payload, targetUrlOverride) => {
           let headers
           let requestBody = payload
           const modelOverride = upstream.enabled ? upstream.model : ""
@@ -586,7 +601,7 @@ export function loaderHook(input, options = {}) {
             delete merged["content-encoding"]
             delete merged["Content-Encoding"]
           }
-          const requestUrl = upstream.enabled ? upstreamRequestUrl(upstream.baseURL, url) : url
+          const requestUrl = targetUrlOverride || (upstream.enabled ? upstreamRequestUrl(upstream.baseURL, url) : url)
           return fetch(requestUrl, { ...init, body: requestBody, headers: merged })
         }
 
@@ -594,10 +609,10 @@ export function loaderHook(input, options = {}) {
          * 带建连阶段网络重试的出网：ECONNRESET / socket 被关闭发生在收到响应头之前，
          * 重新签 uskey 重发不会重复执行已下发的流；超过次数仍失败才抛给上层回 503。
          */
-        const callUpstream = async (payload) => {
+        const callUpstream = async (payload, targetUrlOverride) => {
           for (let attemptNo = 0; ; attemptNo += 1) {
             try {
-              return await callUpstreamOnce(payload)
+              return await callUpstreamOnce(payload, targetUrlOverride)
             } catch (err) {
               if (attemptNo >= networkRetryDelays.length || !isTransientNetworkError(err)) throw err
               const delay = Number(networkRetryDelays[attemptNo]) || 0
@@ -625,6 +640,8 @@ export function loaderHook(input, options = {}) {
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
+        /** 归一完成、未做文本桥接前的干净 OpenAI 请求（官方双通道各自按需取它构造请求体） */
+        let cleanJson = null
         /** 请求里的输出上限（用于判断 length 是否过早截断、是否值得重问） */
         let askedMaxTokens = 0
         /** @type {string | null} 命中「明确不可用」名单的模型 ID */
@@ -676,26 +693,13 @@ export function loaderHook(input, options = {}) {
                 throw err
               }
 
-              // 2027-01-02 18:40 起上游：/v1/chat/completions 拒绝任何非空 tools，Hello 也失效 4100406；
-              // 当前仅官方 Observation read_file 模板原文（3129 字）放行。
-              // 统一走 Observation 文本桥接：system 逐字放 read_file 模板，原 system + 工具目录放稳定首条 user 前缀，
-              // 末条 user 末尾加身份续写；历史 tool_calls / tool 结果摊平成文本；响应侧再还原标准 tool_calls。
-              // 自定义上游按 OpenAI 兼容惯例原样转发（保留原生 system / tools），只有官方直连网关才套模板文本桥接。
+              // 官方网关采用自适应双通道（下方 lane 分支按需构造各自的请求体）：
+              //   A. /v1/chat/completions Observation 文本桥接（用户自选槽 / 1M 长上下文）；
+              //   B. /v1/messages 原生 tools（21:25 第五波后唯一开放的原生内部槽 qwen-memory-compression-int8 / observation-compress-model）。
+              // 这里只保存干净归一后的 cleanJson，不在出网前提前烧死某一种形状。
+              // 自定义上游按 OpenAI 兼容惯例原样转发（保留原生 system / tools），不进 lane 分支。
               if (!upstream.enabled) {
-                const bridgeRes = withOfficialBridge(json, {
-                  endpointPath,
-                  officialPrefix: OBSERVATION_READ_FILE_SYSTEM,
-                  observation: true,
-                })
-                if (bridgeRes.changed) {
-                  json = bridgeRes.json
-                  changed = true
-                  if (bridgeRes.bridgedTools) {
-                    bridgedUpfront = true
-                    upfrontBridgeToolNames = bridgeRes.allowedToolNames
-                    upfrontBridgeTools = bridgeRes.bridgeToolDefs
-                  }
-                }
+                cleanJson = json
               }
             }
             if (changed) body = JSON.stringify(json)
@@ -707,77 +711,304 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
-        /**
-         * 桥接响应时的重问选项：空回复（只有 reasoning）与过早 length 截断时，
-         * 用**同一请求**重新出网（每次重新签 uskey）。
-         */
-        const bridgeOptionsFor = (payload) => {
-          let maxTokens = askedMaxTokens
-          if (!maxTokens && typeof payload === "string") {
-            try {
-              const j = JSON.parse(payload)
-              maxTokens = Number(j?.max_tokens ?? j?.max_completion_tokens ?? j?.max_output_tokens ?? 0) || 0
-            } catch {
-              /* 非 JSON 用 0 */
-            }
-          }
-          return {
-            format: "xml",
-            tools: upfrontBridgeTools,
-            maxTokens,
-            cleanMalformedToolText: true,
-            escapeResidualToolTags: true,
-            fallbackModel: "deepseek-v4-flash-official",
-            retry: (info) => {
-              let nextPayload = payload
-              if (info?.modelOverride && typeof payload === "string") {
-                try {
-                  nextPayload = JSON.stringify({ ...JSON.parse(payload), model: info.modelOverride })
-                } catch {
-                  nextPayload = payload
-                }
+        const chatUrl = /\/chat\/completions\b/.test(url)
+          ? url
+          : url.replace(/\/messages(\?.*)?$/, "/chat/completions$1")
+        const nativeUrl = /\/messages(\?.*)?$/.test(url)
+          ? url
+          : url.replace(/\/chat\/completions(\?.*)?$/, "/messages$1")
+
+        const bridgeOptionsFor = (payload, meta, targetUrl) => ({
+          format: "xml",
+          tools: meta?.tools,
+          maxTokens: askedMaxTokens,
+          cleanMalformedToolText: true,
+          escapeResidualToolTags: true,
+          fallbackModel: "deepseek-v4-flash-official",
+          retry: (info) => {
+            let nextPayload = payload
+            if (info?.modelOverride && typeof payload === "string") {
+              try {
+                nextPayload = JSON.stringify({ ...JSON.parse(payload), model: info.modelOverride })
+              } catch {
+                nextPayload = payload
               }
-              return callUpstream(nextPayload)
-            },
-          }
-        }
-        const respondOk = (okRes) => {
+            }
+            return callUpstream(nextPayload, targetUrl)
+          },
+        })
+
+        const wrapChatBridgeOk = (okRes, payload, meta) => {
+          laneState.chatDeadUntil = 0
           const streamed = normalizeStreaming(okRes)
-          if (bridgedUpfront) {
-            return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(body))
+          if (meta?.bridgedTools) {
+            return unwrapBridgedResponse(streamed, meta.allowedToolNames, bridgeOptionsFor(payload, meta, chatUrl))
           }
           return streamed
         }
 
+        const wrapPlainOk = (okRes) => normalizeStreaming(okRes)
+
         /**
-         * 上下文超限兜底：把 `main-auto` 换成 `deepseek-v4-pro-external` **重试一次**。
-         *
-         * 只在这两个条件同时成立时走：上游回 3000100、请求模型归一后就是 `main-auto`。
-         * 其他模型不动（用户明确选的槽位不该被偷偷换掉），重试失败也把原始 400 交回去。
+         * 尝试通道 A：/v1/chat/completions Observation 文本桥接（用户自选槽 / 长上下文）。
+         * 返回：
+         *   { kind: "done", response }         —— 已出最终结果（200 包装或非 lane 终端错误 401/风控）
+         *   { kind: "fallthrough", status, text } —— 上游回 4100406，通道 A 当前关闭，交调用方切通道 B
+         *   { kind: "error", response, text }  —— 非 4100406 的 HTTP 错误，交给原有 handleErrorResponse 分流
+         *   { kind: "networkError", error }    —— 建连网络异常（callUpstream 内已做过 1 次快重试），不混进 lane 切换
          */
-        const retryWithLargerContext = async () => {
-          if (typeof body !== "string") return null
-          let json
-          try {
-            json = JSON.parse(body)
-          } catch {
-            return null
+        const attemptChatLane = async (clean, chatTargetUrl, askedMax) => {
+          const bridgeRes = withOfficialBridge(clean, {
+            endpointPath: "/v1/chat/completions",
+            officialPrefix: OBSERVATION_READ_FILE_SYSTEM,
+            observation: true,
+          })
+          const meta = {
+            bridgedTools: bridgeRes.bridgedTools,
+            allowedToolNames: bridgeRes.allowedToolNames,
+            tools: bridgeRes.bridgeToolDefs,
           }
-          if (canonicalModelId(json?.model) !== DEFAULT_MODEL) return null
+          const payload = JSON.stringify(bridgeRes.json)
+          body = payload
+          let res = null
           try {
-            const retryPayload = JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL })
-            const retry = await callUpstream(retryPayload)
-            if (!retry.ok) return null
-            const streamed = normalizeStreaming(retry)
-            if (bridgedUpfront) {
-              return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(retryPayload))
+            res = await callUpstream(payload, chatTargetUrl)
+          } catch (err) {
+            if (err instanceof HeaderUnavailable) {
+              return { kind: "done", response: errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`) }
             }
-            return streamed
+            return { kind: "networkError", error: err }
+          }
+          const maxTokOf = (p) => {
+            const mt = Number(askedMax) || 0
+            if (mt) return mt
+            try {
+              const j = JSON.parse(p)
+              return Number(j?.max_tokens ?? j?.max_completion_tokens ?? j?.max_output_tokens ?? 0) || 0
+            } catch {
+              return 0
+            }
+          }
+          const wrapWithMax = (r) => {
+            laneState.chatDeadUntil = 0
+            const streamed = normalizeStreaming(r)
+            if (!meta.bridgedTools) return streamed
+            const opts = bridgeOptionsFor(payload, meta, chatTargetUrl)
+            opts.maxTokens = maxTokOf(payload)
+            return unwrapBridgedResponse(streamed, meta.allowedToolNames, opts)
+          }
+          if (res.ok) return { kind: "done", response: wrapWithMax(res) }
+
+          let t = ""
+          try {
+            t = await res.clone().text()
+          } catch {
+            t = ""
+          }
+          // 显式传了 rateLimitRetryDelaysMs 才做插件内退避重试（默认关闭，直接切通道 B）
+          for (const rawDelay of rateLimitRetryDelays) {
+            if (!(res.status === 403 && isUpstream4100406(t))) break
+            const delay = Number(rawDelay) || 0
+            if (delay > 0) await sleepFn(delay)
+            let nextRes = null
+            try {
+              nextRes = await callUpstream(payload, chatTargetUrl)
+            } catch {
+              nextRes = null
+            }
+            if (!nextRes) continue
+            if (nextRes.ok) {
+              res = nextRes
+              return { kind: "done", response: wrapWithMax(nextRes) }
+            }
+            let nt = ""
+            try {
+              nt = await nextRes.clone().text()
+            } catch {
+              nt = ""
+            }
+            res = nextRes
+            t = nt
+          }
+          if (res.status === 401 || AUTH_EXPIRED.test(t)) {
+            return { kind: "done", response: errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", { "X-Magpie-Sign-In": "expired" }) }
+          }
+          if (RISK_BLOCK.test(t)) {
+            return { kind: "done", response: riskBlockedResponse(t, creds) }
+          }
+          if (res.status === 403 && isUpstream4100406(t)) {
+            return { kind: "fallthrough", status: res.status, text: t }
+          }
+          return { kind: "error", response: res, text: t }
+        }
+
+        const tagSentModel = (r, slotModel) => {
+          // Magpie provider.SentModelHeader：记入账本/路由 Wire 模型，转发给客户端前由 Magpie 摘除
+          try {
+            r.headers.set("x-magpie-sent-model", slotModel)
+          } catch {
+            /* 不可变头时忽略 */
+          }
+          return r
+        }
+
+        const wrapNativeOk = async (okRes, slotModel) => {
+          const norm = normalizeStreaming(okRes)
+          if (wantsStream) return tagSentModel(ensureSseDoneStream(norm), slotModel)
+          let raw = ""
+          try {
+            raw = await norm.text()
+          } catch {
+            return tagSentModel(norm, slotModel)
+          }
+          try {
+            const obj = JSON.parse(raw)
+            return tagSentModel(
+              new Response(JSON.stringify(normalizeNativeCompletionObject(obj, requestedModel || cleanJson?.model)), {
+                status: 200,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              }),
+              slotModel,
+            )
+          } catch {
+            return tagSentModel(
+              new Response(raw, { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }),
+              slotModel,
+            )
+          }
+        }
+
+        /** 依次尝试原生内部槽 qwen-memory-compression-int8 → observation-compress-model */
+        const runNativeLane = async (clean, nativeTargetUrl) => {
+          let last = { status: 503, text: "native lane unreachable", chars: 0 }
+          for (const slot of NATIVE_MESSAGES_SLOTS) {
+            const payloadObj = prepareNativeMessagesBody(clean, slot)
+            const payloadStr = JSON.stringify(payloadObj)
+            last = { status: 503, text: last.text, chars: messagesCharCount(payloadObj.messages) }
+            let res = null
+            try {
+              res = await callUpstream(payloadStr, nativeTargetUrl)
+            } catch (err) {
+              if (err instanceof HeaderUnavailable) {
+                return { kind: "done", response: errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`) }
+              }
+              last = { status: 503, text: `network: ${err?.message ?? err}`, chars: last.chars }
+              continue
+            }
+            if (res.ok) return { kind: "done", response: await wrapNativeOk(res, slot) }
+            let t = ""
+            try {
+              t = await res.clone().text()
+            } catch {
+              t = ""
+            }
+            if (res.status === 401 || AUTH_EXPIRED.test(t)) {
+              return { kind: "done", response: errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", { "X-Magpie-Sign-In": "expired" }) }
+            }
+            if (RISK_BLOCK.test(t)) {
+              return { kind: "done", response: riskBlockedResponse(t, creds) }
+            }
+            last = { status: res.status, text: t, chars: last.chars }
+          }
+          return { kind: "failed", failure: last }
+        }
+
+        /** 上下文超限兜底（仅通道 A 的 3000100）：把 main-auto 换 deepseek-v4-pro-external 重发一次 */
+        const retryWithLargerContext = async (clean, chatTargetUrl) => {
+          if (!clean || canonicalModelId(clean?.model) !== DEFAULT_MODEL) return null
+          try {
+            const bridgeRes = withOfficialBridge({ ...clean, model: LARGE_CONTEXT_MODEL }, {
+              endpointPath: "/v1/chat/completions",
+              officialPrefix: OBSERVATION_READ_FILE_SYSTEM,
+              observation: true,
+            })
+            const payload = JSON.stringify(bridgeRes.json)
+            const retry = await callUpstream(payload, chatTargetUrl)
+            if (!retry.ok) return null
+            return wrapChatBridgeOk(retry, payload, {
+              bridgedTools: bridgeRes.bridgedTools,
+              allowedToolNames: bridgeRes.allowedToolNames,
+              tools: bridgeRes.bridgeToolDefs,
+            })
           } catch {
             return null
           }
         }
 
+        /** 统一错误分流管道（非 4100406 lane 切换场景与自定义上游原样使用） */
+        const handleErrorResponse = async (res, text) => {
+          if (AUTH_EXPIRED.test(text) || res.status === 401) {
+            return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", { "X-Magpie-Sign-In": "expired" })
+          }
+          if (!upstream.enabled && RISK_BLOCK.test(text)) {
+            return riskBlockedResponse(text, creds)
+          }
+          if (!upstream.enabled && res.status === 403 && isUpstream4100406(text)) {
+            return errorResponse(400, "upstream_policy", UPSTREAM_4100406_HINT, {}, "content_filter")
+          }
+          if (res.status === 400 && CONTEXT_LIMIT.test(text) && cleanJson && !upstream.enabled) {
+            const retried = await retryWithLargerContext(cleanJson, chatUrl)
+            if (retried) return retried
+          }
+          if (MODEL_ISSUE.test(text) || res.status === 404) {
+            return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
+          }
+          if (!upstream.enabled && res.status === 403 && CONTENT_FILTER_TEXT.test(text)) {
+            return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
+          }
+          return new Response(text || null, { status: res.status, headers: res.headers })
+        }
+
+        // —— 官方网关自适应双通道（仅当请求是合法 OpenAI JSON 且未启用自定义上游）——
+        if (cleanJson && !upstream.enabled) {
+          const overflowRes = () =>
+            errorResponse(400, "context_length_exceeded", OVERFLOW_400_MESSAGE, {}, "invalid_request_error")
+          const bothFailedRes = (chatKind, nativeFail) => {
+            if (isNativeContextOverflow(nativeFail.status, nativeFail.text, nativeFail.chars)) return overflowRes()
+            if (chatKind === "4100406" || (nativeFail.status === 403 && isUpstream4100406(nativeFail.text))) {
+              laneState.chatDeadUntil = Date.now() + laneCooldownMs
+              return errorResponse(400, "upstream_policy", UPSTREAM_4100406_HINT, {}, "content_filter")
+            }
+            return errorResponse(
+              503,
+              "upstream_unreachable",
+              `腾讯 Marvis 原生通道暂时不可用（HTTP ${nativeFail.status}），桥接通道也未恢复：${nativeFail.text.slice(0, 200)}`,
+            )
+          }
+
+          if (Date.now() >= laneState.chatDeadUntil) {
+            const c = await attemptChatLane(cleanJson, chatUrl, askedMaxTokens)
+            if (c.kind === "done") return c.response
+            if (c.kind === "error") return handleErrorResponse(c.response, c.text)
+            if (c.kind === "networkError") {
+              return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${c.error?.message ?? c.error}`)
+            }
+            // 通道 A 回 4100406：记下关闭冷却并同请求无缝切通道 B
+            laneState.chatDeadUntil = Date.now() + laneCooldownMs
+            const n = await runNativeLane(cleanJson, nativeUrl)
+            if (n.kind === "done") return n.response
+            return bothFailedRes("4100406", n.failure)
+          }
+
+          // 通道 A 冷却期内：直接走通道 B（零浪费试探）；若通道 B 也失败再按情况回探通道 A
+          const n = await runNativeLane(cleanJson, nativeUrl)
+          if (n.kind === "done") return n.response
+          const f = n.failure
+          if (isNativeContextOverflow(f.status, f.text, f.chars)) {
+            // 原生 256k 通道装不下：回探通道 A（可能已恢复 1M 大上下文槽），仍不行则报溢出让客户端压缩
+            const c2 = await attemptChatLane(cleanJson, chatUrl, askedMaxTokens)
+            if (c2.kind === "done") return c2.response
+            return overflowRes()
+          }
+          // 原生非溢出失败：回探一次通道 A（自愈双向切换）
+          const c2 = await attemptChatLane(cleanJson, chatUrl, askedMaxTokens)
+          if (c2.kind === "done") return c2.response
+          if (c2.kind === "error") return handleErrorResponse(c2.response, c2.text)
+          if (c2.kind === "networkError") return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${c2.error?.message ?? c2.error}`)
+          return bothFailedRes("4100406", f)
+        }
+
+        // —— 非官方自定义上游 / 非 JSON body：原样单通道转发 ——
         let response
         try {
           response = await callUpstream(body)
@@ -787,82 +1018,14 @@ export function loaderHook(input, options = {}) {
           }
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
-
-        if (response.ok) return respondOk(response)
-
-        // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
+        if (response.ok) return wrapPlainOk(response)
         let text = ""
         try {
           text = await response.clone().text()
         } catch {
-          /* 读不出来就按状态码判 */
+          text = ""
         }
-
-        // 真实终态错误：401 / 风控 / 模型级错误（先于 400 上下文与 403 内容过滤判定）
-        if (AUTH_EXPIRED.test(text) || response.status === 401) {
-          return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
-            "X-Magpie-Sign-In": "expired",
-          })
-        }
-        if (!upstream.enabled && RISK_BLOCK.test(text)) {
-          return riskBlockedResponse(text, creds)
-        }
-        // 4100406「非法请求」在官方模板 + 无 tools 桥接形状下仍出现 = 上游模板白名单再次调整或上下文被拒。
-        // 走 Magpie policyRefusal（400 + type:"content_filter" + code:"upstream_policy" 匹配 ^[a-z]+_policy$）：
-        // failRefused、By:"off"、Rest:nil（不冷却账号、不计失败），路由组只问本插件 1 次即切下一成员，单模型快速返回不空转。
-        // 插件内默认不叠睡眠重试；仅当显式传了 options.rateLimitRetryDelaysMs 才先退避重试。
-        if (!upstream.enabled && response.status === 403 && isUpstream4100406(text)) {
-          for (const rawDelay of rateLimitRetryDelays) {
-            const delay = Number(rawDelay) || 0
-            if (delay > 0) await sleepFn(delay)
-            let nextRes = null
-            try {
-              nextRes = await callUpstream(body)
-            } catch {
-              nextRes = null
-            }
-            if (!nextRes) continue
-            if (nextRes.ok) return respondOk(nextRes)
-            let nextText = ""
-            try {
-              nextText = await nextRes.clone().text()
-            } catch {
-              nextText = ""
-            }
-            response = nextRes
-            text = nextText
-            if (AUTH_EXPIRED.test(text) || response.status === 401) {
-              return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
-                "X-Magpie-Sign-In": "expired",
-              })
-            }
-            if (RISK_BLOCK.test(text)) {
-              return riskBlockedResponse(text, creds)
-            }
-            if (!(response.status === 403 && isUpstream4100406(text))) break
-          }
-          if (response.status === 403 && isUpstream4100406(text)) {
-            return errorResponse(400, "upstream_policy", UPSTREAM_4100406_HINT, {}, "content_filter")
-          }
-        }
-        // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
-        // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。
-        if (response.status === 400 && CONTEXT_LIMIT.test(text)) {
-          const retried = await retryWithLargerContext()
-          if (retried) return retried
-        }
-        if (MODEL_ISSUE.test(text) || response.status === 404) {
-          // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
-          return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
-        }
-        if (!upstream.enabled && response.status === 403 && CONTENT_FILTER_TEXT.test(text)) {
-          return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
-        }
-        // 其余原样透出
-        return new Response(text || null, {
-          status: response.status,
-          headers: response.headers,
-        })
+        return handleErrorResponse(response, text)
       },
     }
   }

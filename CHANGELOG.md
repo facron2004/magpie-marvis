@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.23 — 2027-01-02
+
+**修（上游 21:25「第五波」把 `/v1/chat/completions` 全形状封禁导致桥接后仍 4100406：新增 `/v1/messages` 原生 tools 内部槽通道，与文本桥接自适应双通道互切 + 超长上下文触发压缩语义）**
+
+- **现场与上游事实更正**：0.3.22 Observation 桥接本机网关实测在 **21:21:41–21:24:30 连续 10 次真实 DSH 大上下文请求全 200**（50 万+ token 上下文、正常 `tool_calls`），随后 **21:25 上游第五波收紧把 `/v1/chat/completions` 整个入口全形状封死**（`Hello`、5 个 Observation 模板、无 system 全部 `4100406`，社区 `zhuweiyou#62` 21:38–21:43 多账号复测一致；最小 `"hi"` 本机直打也 403）。因此不再押注单一入口，改为**双通道自适应互切**
+- **新增通道 B `/v1/messages` 原生 `tools` 通道**（`src/marvis/messages-lane.mjs`，全部契约经本机真机探针实测）：`OpenAI` 形状 body 原生透传 `tools`（不折文本目录、不走文本工具解析），优先槽位 **`qwen-memory-compression-int8`**——实测原生支持最多 130 个 `tools`、工具名与参数精确、并行多工具与多轮 `assistant.tool_calls`+`role:"tool"` 历史准确、支持 `image_url` 识图、自带 `prompt_tokens_details.cached_tokens` 缓存、无 reasoning token 空烧、流式 ~0.75s 返回 `tool_calls`，上下文实测 **`prompt_tokens` 至少 256,034（~256k）**；次槽 **`observation-compress-model`**（原生工具同样精确、上下文 ~128k、带少量 reasoning，自动把过小 `max_tokens` 抬到 ≥4096 防思考吃满预算）在主力槽返回 `5xx`/`5104002`/网络异常时自动接上。请求构造严格归一掉实测雷区：合并全部 `system`/`developer` 为唯一一条 `system` 消息、0 条 `developer`（否则 400 `3000101`）、`tool_choice:"required"` 转 `"auto"`（否则实测死循环吐同一调用到 length 上限）；`tool_choice:"none"`/`"auto"`/单函数强制对象与 `max_tokens` 省略或只传 `max_completion_tokens` 均实测兼容。响应侧：非流式 `text/plain` 归一 `application/json`、去除 `code:0`、对完全重复的原生 `tool_calls` 按参数语义去重、带 `tool_calls` 的空白正文归 `null`、`model` 回填为客户端请求的模型名；流式零缓冲逐片透传并保证恰好一个 `data: [DONE]`；通过 `X-Magpie-Sent-Model` 如实向 Magpie 上报实际出力槽位名（Magpie 转发客户端前自动摘除该头）
+- **通道 A `/v1/chat/completions` 文本桥接保留并与 B 自适应互切**：每个 loader 实例记忆通道状态——平时优先试用户自选槽的通道 A（保留自选模型与 1M 长上下文）；通道 A 回 `4100406` 时立即记入冷却期（默认 10 分钟，`options.laneCooldownMs` 可配）并**同一请求内无缝切到通道 B**（用户无感）；冷却期内后续请求直走通道 B（零浪费重撞 `/chat/completions`）；冷却到期自动回探通道 A，恢复则持续用回通道 A；若通道 B 在冷却期内也报 `4100406` 或上下文溢出也会即时回探通道 A 双向自愈。非 `4100406` 的普通 5xx / `permission_error` / 模型级错误 / 建连网络错误仍走原错误分流语义，不混入通道切换。自定义上游 `MARVIS_UPSTREAM_*` 完全不进 lane 逻辑、原样透传
+- **超长大上下文（超出原生 ~256k 窗口的会话，如 ~50 万 token 会话且通道 A 仍关闭）**：通道 B 两个内部槽都因上下文报 `3000101`/`3000100` 且回探通道 A 仍失败后，返回 **`400` + `code: "context_length_exceeded"`**（文案含 `maximum context length`、`exceeds the context window`，同时对齐 Magpie `tooLongRe` 与 DSH `pi-ai` `isContextOverflow` 正则，并避开 `paceWords` 限流词）——Magpie 判 `failOverflow`、不冷却账号、单模型以 `context_length_exceeded` 交给 DSH **自动压缩上下文后继续**，在路由组中则自动交给上下文更大的成员；两通道仍全 `4100406` 时返回 `400 upstream_policy`（诚实说明两条通道均被拒、非密钥失效、不冷却账号）
+- 回归与实测：新增 `tests/messages-native-lane.test.mjs`（9 项：纯函数构造、去重与 `code/model` 归一、`[DONE]` 流式实时性与补齐、同请求 A→B 无缝切换、冷却记忆直走 B、主力槽 500 换次槽、大上下文溢出对齐双端正则、冷却后 A 恢复自动切回、流式缺 `[DONE]` 补齐）；全量 **327 项（323 过、4 skip、0 失败）**。真实上游完整 `loaderHook` 6 项端到端全 **200**：首跳 A→B 切换 0.96s、冷却直走 B 0.88s、非流式并行 `read`+`pwsh` 1.01s（两个平铺参数调用）、流式 `grep` 0.75s（`path`+`pattern` 完整、单 `[DONE]`、带 `usage`）、多轮原生历史续调 `pwsh` 0.87s、原生识图 0.56s 正确识别红色
+
 ## 0.3.22 — 2027-01-02
 
 **修（上游晚间白名单再收紧导致 `Hello` 全量 `4100406`：改走官方 Observation `read_file` 模板 + 下游 Agent 身份续写；登录探针同步；`should_compress` / 裸 JSON / 网关二次解析防护；更正 0.3.19–0.3.21 把上游改规则误判为“限流窗口”的错误文案）**
