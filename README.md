@@ -34,7 +34,7 @@
 | `marvis-deepseek-v4.1-flash-h20` | 旗舰深度 | 1M | ✓ | ✓ |
 | `marvis-deepseek-v4-flash` | 基础轻量 | 1M | ✓ | ✓ |
 | `marvis-hunyuan-hy4` | 旗舰通用 | 1M | ✓ | ✓ |
-| `marvis-hunyuan-hy4-flash` | 极速 | 1M | ✓ | ✓ |
+| `marvis-hunyuan-hy4.1-flash` | 极速（HY4.1 Flash） | 1M | ✓ | ✓ |
 | `marvis-hunyuan-vision-2.0` | 视觉 | 32k | ✗ | ✓ |
 | `marvis-qwen3-vision` | 视觉轻量 | 32k | ✓ | ✓ |
 

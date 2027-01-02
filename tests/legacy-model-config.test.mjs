@@ -15,7 +15,7 @@
 //   · 其余 defaults 外条目**原样保留**：键 / id / name 不改写成别的模型
 //   · 能归一到 defaults 的（旧数字下标 `0`…`7` / 槽位名 `main-auto` /
 //     真实显示名）仍归一成真实显示名，apiId 保留上游槽位名
-//   · `staticModels()` / `providerModels()` 对外仍只有 8 个真实显示模型，
+//   · `staticModels()` / `providerModels()` 对外仍只有 12 个真实显示模型，
 //     内部槽位名 `main-auto` 不得出现在 key / id / name
 //   · 用户改过的字段优先，插件只补缺
 
@@ -27,6 +27,7 @@ import {
   providerModels,
   UNAVAILABLE_MODEL_IDS,
   isUnavailableModel,
+  MODEL_ALIASES,
 } from "../src/context.mjs"
 import { mergeModels } from "../src/hooks/config.mjs"
 
@@ -63,7 +64,7 @@ test("对象形态：app-auto 保留，且键 / id / name 不被改名成其他�
   assert.equal(merged["app-auto"].limit.context, 1_000_000, "用户字段原样保留")
 })
 
-test("对象形态：四个旧真实槽位都在，默认 8 条一条不少", () => {
+test("对象形态：四个旧真实槽位都在，默认 12 条一条不少", () => {
   const user = Object.fromEntries(LEGACY_REAL_SLOTS.map((s) => [s, legacyModel(s)]))
   const merged = mergeModels(defaults, user)
 
@@ -143,12 +144,11 @@ test("denylist 与保留共存：混合输入下 kimi 走、app-auto 留", () =>
   )
 })
 
-// ── 4. 数字 0..7 仍归一真实显示名 ────────────────────────────────
+// ── 4. 数字 0..14 仍归一真实显示名（按锁死的 0.3.15 顺序）──────────
 
-test("旧数字下标 0..7 归一成真实显示名，apiId 保留槽位名", () => {
-  const list = Object.values(defaults)
+test("旧数字下标 0..14 归一成真实显示名，apiId 保留槽位名", () => {
   const user = Object.fromEntries(
-    list.map((m, i) => [String(i), { ...m, id: String(i), name: String(i) }]),
+    Object.entries(MODEL_ALIASES).map(([index, slot]) => [index, { id: index, name: index, apiId: slot }]),
   )
   const merged = mergeModels(defaults, user)
 
@@ -191,11 +191,11 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
   assert.equal(merged["marvis-deepseek-v4.1-flash-auto"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
-test("staticModels() / providerModels() 仍只有 8 个真实显示模型且 main-auto 不可见", () => {
+test("staticModels() / providerModels() 仍只有 12 个真实显示模型且 main-auto 不可见", () => {
   const statics = staticModels()
   const providers = providerModels()
-  assert.equal(Object.keys(statics).length, 15, "对外静态目录仍是 8 条")
-  assert.equal(Object.keys(providers).length, 15, "provider 模型目录仍是 8 条")
+  assert.equal(Object.keys(statics).length, 12, "对外静态目录是 12 条")
+  assert.equal(Object.keys(providers).length, 12, "provider 模型目录是 12 条")
   assert.deepEqual(Object.keys(statics).sort(), defaultKeys)
 
   for (const [key, model] of [...Object.entries(statics), ...Object.entries(providers)]) {

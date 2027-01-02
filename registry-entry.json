@@ -5,7 +5,7 @@
     "marvis"
   ],
   "summary": {
-    "en": "Tencent Marvis models with Marvis-branded real model names (DeepSeek V4.1 Flash, Hunyuan Hy4 / Hy3, Hunyuan Vision 2.0, Qwen3 Vision and more) — called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
-    "zh": "把腾讯 Marvis 的自动路由与 DeepSeek V4.1 Flash、混元 Hy4 / Hy3、混元视觉 2.0、Qwen3 Vision 等模型接进 magpie，显示名为 marvis- 前缀 + 真实模型名，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
+    "en": "Tencent Marvis models with Marvis-branded real model names (DeepSeek V4.1 Flash, Hunyuan HY4.1 Flash / Hy4 / Hy3, Hunyuan Vision 2.0, Qwen3 Vision and more) — called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
+    "zh": "把腾讯 Marvis 的自动路由与 DeepSeek V4.1 Flash、混元 HY4.1 Flash / Hy4 / Hy3、混元视觉 2.0、Qwen3 Vision 等模型接进 magpie，显示名为 marvis- 前缀 + 真实模型名，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
   }
 }

@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.15"
+export const PLUGIN_VERSION = "0.3.16"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
@@ -107,7 +107,9 @@ const TABLE = [
   //
   // 已移除（上游 400 无效模型id / 500 / 空响应，不是我们这边的问题）：
   //   glm-5v-turbo-thinking · claude-opus-4-6-thinking · memory-compress · profile-request-placeholder
-  //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
+  //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）
+  //   2027-01-02 复测：claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4 与 gemini / grok / glm 等国外槽位
+  //   全部 400 `4130001 无效模型id`（或 500），整批从目录移除；旧显示名仍归一后本地 404。
 
   // ── DeepSeek ────────────────────────────────────────────────
   ["main-auto", "marvis-deepseek-v4.1-flash-auto", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
@@ -128,20 +130,44 @@ const TABLE = [
 
   // ── 其他厂商（品牌前缀 + 真实模型名；旧显示名保留在 LEGACY_DISPLAY_ALIASES 里做兼容） ──
   ["hy3-preview-agent-real", "marvis-hunyuan-hy3", 1_000_000, { reasoning: true, tools: true }],
-  ["claude-sonnet-4-6", "marvis-claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["claude-opus-4-6", "marvis-claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["gpt-5.4", "marvis-gpt-5.4", 1_000_000, { reasoning: true, tools: true, vision: true }],
   ["hunyuan-turbos-vision", "marvis-hunyuan-vision-2.0", 32_000, { vision: true }],
 
   // ── 2027-01-01 逐槽位实测补录（我们分支的探针结果，上游 0.3.10 的表还是 2026-11 的）──
   ["deepseek-v4.1-flash-external", "marvis-deepseek-v4.1-flash-1017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
   ["deepseek-v4-flash-volcengine", "marvis-deepseek-v4-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["deepseek/deepseek-v4-flash", "deepseek-v4-flash"] }],
   ["hy4", "marvis-hunyuan-hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4"] }],
-  ["hy4-flash", "marvis-hunyuan-hy4-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4-flash"] }],
+  // 2027-01-02 用户实测：上游 `hy4-flash` 槽位实际就是 HY4.1 Flash（客户端文案也写 Hy4.1 flash），
+  //   槽位名不变（改了上游会 400），只改显示名。
+  ["hy4-flash", "marvis-hunyuan-hy4.1-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/hy4-flash"] }],
   ["venus-vision-llm", "marvis-qwen3-vision", 32_000, { vision: true, tools: true }],
   ["deepseek-v4-flash-official", "marvis-deepseek-v4.1-flash-1214", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
   ["deepseek-v4.1-flash-h20", "marvis-deepseek-v4.1-flash-h20", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"], catalog: ["tencent-tokenhub/deepseek-v4.1-flash", "deepseek-v4.1-flash"] }],
   ]
+
+/**
+ * 0.3.15 的 15 格 TABLE 顺序 —— 数字下标别名必须锁死它。
+ *
+ * ⚠ 0.3.16 从 TABLE 删了 3 条实测 400 的国外槽位（claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4），
+ *   若直接从 TABLE 派生下标，`marvis/7`（原 hunyuan-turbos-vision）会静默改指别的模型。
+ *   被删的下标 4/5/6 仍指回已删槽位 → denylist 本地 404，不会误路由。
+ */
+const LEGACY_TABLE_ORDER = [
+  "main-auto",
+  "deepseek-v4-pro-external",
+  "hy3-preview-agent",
+  "hy3-preview-agent-real",
+  "claude-sonnet-4-6",
+  "claude-opus-4-6",
+  "gpt-5.4",
+  "hunyuan-turbos-vision",
+  "deepseek-v4.1-flash-external",
+  "deepseek-v4-flash-volcengine",
+  "hy4",
+  "hy4-flash",
+  "venus-vision-llm",
+  "deepseek-v4-flash-official",
+  "deepseek-v4.1-flash-h20",
+]
 
 /**
  * 旧版存量的模型 ID 别名。
@@ -151,10 +177,10 @@ const TABLE = [
  * 上游会回 `400 无效模型 id`。
  *
  * 新配置会改成按槽位名存，但用户已有的路由不能作废 —— 所以在 loader 里
- * 把纯数字 ID 映射回 TABLE 顺序对应的槽位，旧路由继续可用。
+ * 把纯数字 ID 映射回 0.3.15 的槽位顺序（LEGACY_TABLE_ORDER），旧路由继续可用。
  */
 export const MODEL_ALIASES = Object.freeze(
-  Object.fromEntries(TABLE.map(([id], index) => [String(index), id])),
+  Object.fromEntries(LEGACY_TABLE_ORDER.map((id, index) => [String(index), id])),
 )
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
@@ -170,9 +196,6 @@ const SERVED_BY_SLOT = Object.freeze({
   "deepseek-v4-pro-external": "deepseek-v4-1-flash-261017",
   "hy3-preview-agent": "deepseek-v4-flash-ga-260731",
   "hy3-preview-agent-real": "hy3",
-  "claude-sonnet-4-6": "claude-sonnet-4-6",
-  "claude-opus-4-6": "claude-opus-4-6",
-  "gpt-5.4": "gpt-5.4-2026-03-05",
   "hunyuan-turbos-vision": "HY-Vision-2.0-instruct",
   "deepseek-v4.1-flash-external": "DeepSeek V4.1 Flash 1017",
   "deepseek-v4-flash-volcengine": "DeepSeek V4 Flash",
@@ -221,6 +244,7 @@ const LEGACY_DISPLAY_ALIASES = Object.freeze({
   "DeepSeek V4 Flash": "deepseek-v4-flash-volcengine",
   hy4: "hy4",
   "hy4-flash": "hy4-flash",
+  "hy4.1-flash": "hy4-flash",
   "qwen3-vision": "venus-vision-llm",
   "DeepSeek V4.1 Flash 1214": "deepseek-v4-flash-official",
   "DeepSeek V4.1 Flash H20": "deepseek-v4.1-flash-h20",
@@ -232,11 +256,16 @@ const LEGACY_DISPLAY_ALIASES = Object.freeze({
   "marvis-legacy-1": "claude-sonnet-4-6",
   "marvis-legacy-2": "claude-opus-4-6",
   "marvis-legacy-3": "gpt-5.4",
+  // 0.3.16 移除的国外槽位显示名：归一成已删槽位 → 命中 denylist → 本地 404
+  "marvis-claude-sonnet-4-6": "claude-sonnet-4-6",
+  "marvis-claude-opus-4-6": "claude-opus-4-6",
+  "marvis-gpt-5.4": "gpt-5.4",
   "marvis-vision": "hunyuan-turbos-vision",
   "marvis-flash": "deepseek-v4.1-flash-external",
   "marvis-flash-lite": "deepseek-v4-flash-volcengine",
   "marvis-ultra": "hy4",
   "marvis-fast": "hy4-flash",
+  "marvis-hunyuan-hy4-flash": "hy4-flash",
   "marvis-vision-lite": "venus-vision-llm",
   "marvis-pro": "deepseek-v4-flash-official",
   "marvis-max": "deepseek-v4.1-flash-h20",

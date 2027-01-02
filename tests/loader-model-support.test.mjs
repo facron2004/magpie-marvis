@@ -194,7 +194,7 @@ test("内部槽位 main-auto 本身仍被接受（兼容），但显示名不是
 })
 
 test("TABLE 里槽位 / 显示名 / 旧下标全部放行（denylist 除外）", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 15)
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 12)
   assert.equal(Object.keys(MODEL_ALIASES).length, 15)
 
   const cases = []

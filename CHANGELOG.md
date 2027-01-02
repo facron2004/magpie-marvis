@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.16 — 2027-01-02
+
+**改（HY4 Flash 显示名改为 `marvis-hunyuan-hy4.1-flash`；移除实测 400 的国外槽位）**
+
+- `hy4-flash` 槽位显示名 `marvis-hunyuan-hy4-flash` → `marvis-hunyuan-hy4.1-flash`（用户实测上游就是 HY4.1 Flash；上游槽位名不变，`marvis-hunyuan-hy4-flash` 与 `hy4.1-flash` 留在 `LEGACY_DISPLAY_ALIASES` 归一）
+- 从模型表移除 2027-01-02 复测全部 400 `4130001 无效模型id` 的 3 条国外槽位：`claude-sonnet-4-6` / `claude-opus-4-6` / `gpt-5.4`（模型数 15 → 12）；旧显示名 `marvis-claude-*` / `marvis-gpt-5.4` 归一后命中 denylist，本地 404
+- 新增 `LEGACY_TABLE_ORDER` 锁死 0.3.15 的 15 格顺序，旧数字下标 `0`…`14` 不因删表错位（被删的下标 4/5/6 命中 denylist 本地 404）
+
 ## 0.3.15 — 2027-01-02
 
 **改（模型显示名改为 `marvis-` 品牌前缀 + 真实模型名，一眼看出背后是什么模型）**

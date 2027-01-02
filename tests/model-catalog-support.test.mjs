@@ -25,6 +25,7 @@ import {
   canonicalModelId,
   displayModelId,
   expectedServedModel,
+  MODEL_ALIASES,
 } from "../src/context.mjs"
 import { mergeModels } from "../src/hooks/config.mjs"
 
@@ -171,10 +172,9 @@ test("providerModels() 可见 key/id/name 均不含 main-auto；api.id 可以是
 // ── 4. 旧数字映射不回归 ──────────────────────────────────────────
 
 test("旧数字下标对象键归一成真实显示名（旧路由不回归）", () => {
-  // 旧版把模型表持久化成 {"0":..,"1":..}，且 id 也是数字
-  const list = Object.values(defaults)
+  // 旧版把模型表持久化成 {"0":..,"1":..}，且 id 也是数字；下标按锁死的 0.3.15 顺序
   const user = Object.fromEntries(
-    list.map((m, i) => [String(i), { ...m, id: String(i), name: String(i) }]),
+    Object.entries(MODEL_ALIASES).map(([index, slot]) => [index, { id: index, name: index, apiId: slot }]),
   )
   const merged = mergeModels(defaults, user)
   assert.deepEqual(
