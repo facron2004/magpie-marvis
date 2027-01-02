@@ -16,8 +16,8 @@
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
 - **可读模型名** —— 模型列表直接用可读模型名（如 `Hy 4.1 Flash`、`Deepseek V4.1 Flash 1214`），不带 `marvis-` 前缀；上游槽位照旧按真实 id 路由
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
-- **工具调用 + 识图** —— 上游 `/v1/chat/completions` 按白名单放行官方模板并拒绝非空 `tools`（2027-01-02 18:40 起旧 `Hello` 前缀已失效），插件统一走官方 Observation `read_file` 模板文本桥接（身份续写放末条 user，模板原文逐字不动）并在响应侧还原标准 `tool_calls`：兼容 `<tool_call>` / `<toolcall>`（JSON 或命名标签）、`<parameter>`、DSML（多 `<invoke>` 逐个独立解析不串参数）、裸 `<invoke>`、`[Tool Call: 工具名]`、严格裸参数 JSON、未闭合/残片；自动拆开 `{"arguments":…}` 套娃参数（并清洗出站历史里的旧坏参数防止模型越学越歪）、与原生 `tool_calls` 合并去重，正文不残留工具调用标签
-- **反代稳定性（自动重问 + 拒绝分流 + 断线重连）** —— 空回复、过早 `length` 截断、无法解析的坏工具块、误回 `should_compress` 压缩器 JSON 都会自动重问（压缩器 JSON 自动换显式官方槽位重问，绝不把内部 JSON 吐给用户）；正文里作为示例出现的 `<tool_call>` 标记加零宽保护，防 Magpie 网关二次误执行；`ECONNRESET` 建连断线自动换新 uskey 快重试 1 次；桥接后仍被上游回 `4100406` 时按 Magpie `policyRefusal` 约定返回（`400 upstream_policy`）：**不冷却账号、路由组立即切换下一成员、单模型快速返回说明**，文案如实说明非密钥失效
+- **工具调用 + 识图** —— 自适应双通道：`/v1/chat/completions` 开放时走官方模板文本桥接（保留你选的原生 DeepSeek / 混元槽位与长上下文）；该入口被上游收紧封禁（`4100406`）时，**同一请求内自动切到 `/v1/messages` 原生 `tools` 内部槽通道**（不折文本工具目录、原生 `tool_calls`、原生识图、带缓存，流式亚秒级返回），通道恢复后自动切回。文本桥接侧兼容 `<tool_call>`/`<toolcall>`、`<parameter>`、DSML 多 `<invoke>` 拆分、裸 `<invoke>`、`[Tool Call: …]`、严格裸参数 JSON，并自动拆 `arguments` 套娃、清洗历史坏参数
+- **反代稳定性（双通道互切 + 原生槽次备 + 上下文溢出压缩）** —— 原生内部槽优先 `qwen-memory-compression-int8`（~256k 上下文、无思考空耗、支持识图与缓存），故障自动换 `observation-compress-model`；严格归一上游参数雷区（合并多条 `system`/`developer`、剔 `developer`、`required` 转 `auto` 防重复调用死循环、出口原生重复 `tool_calls` 去重）；文本桥接保留空回复/过早截断/坏工具块/`should_compress` 重问与正文示例零宽保护；`ECONNRESET` 自动换新 uskey 快重试 1 次；会话超出当前通道窗口时回标准 `context_length_exceeded` 让 DSH 自动压缩上下文（不冷却账号），两通道同时被上游拒时回明确说明的 `upstream_policy`（非密钥失效、不冷却账号、路由组可切换）
 - **system 提示词可用** —— 调用方的 system / developer 文本原样保留并折进首条 user 的 `[System Instructions]` 块（`system` 字段本身留给上游白名单要求的官方 `read_file` 模板原文）
 - **额度条准确** —— 读 `/v3/marvis_get_wallet` 的四个字段，空号就显示空
 - **多账号** —— 每个账号独立额度，额度耗尽按路由策略切号；同一客户端设备只保留一个有效登录态（见下方登录说明）
@@ -96,7 +96,7 @@ magpie plugin list
 
 **微信登录用的是谁的 appid？** 官方客户端自带的公开值，已内置。要换设 `MARVIS_WX_APP_ID`。
 
-**为什么还会遇到 403 / 4100406？** 上游 `/v1/chat/completions` 的 `system` 白名单近两天已多次调整（从官方前缀 → `Hello` → 2027-01-02 晚间的 Observation `read_file` 模板），且任何非空 `tools` 都会被拒。0.3.22 起插件统一把 `system` 逐字设为官方 `read_file` Observation 模板并去掉 `tools`、把调用方提示词与工具目录折进 user，登录探针也同步换用该模板。若上游之后再次修改模板白名单导致桥接后仍回 `4100406`，插件会按 Magpie `policyRefusal` 约定返回 `400 upstream_policy`（明确标注非密钥失效、不冷却账号、路由组立即切换下一成员），并同步更新模板。
+**为什么还会遇到 4100406？** 上游入口在 2027-01-02 经历了多波收紧（18:40 `Hello` 灰度失效 → 20:00 全量失效，Observation `read_file` 短暂放行后 **21:25 起 `/v1/chat/completions` 全形状失效**）。0.3.23 起插件采用双通道自适应：桥接入口回 `4100406` 会立即无缝切到 `/v1/messages` 原生内部槽通道，并在冷却期后自动回探恢复。只有当**两条通道同时**回 `4100406`（上游把备用入口也收紧）时才会看到 `400 upstream_policy` 提示——它不代表密钥失效，也不会给账号记冷却；若在路由组里使用，Magpie 会切到组内其他模型成员。
 
 ## 参考源
 

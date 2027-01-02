@@ -382,7 +382,7 @@ test("显式配置 rateLimitRetryDelaysMs 时插件内退避重试一次即恢�
   }
 })
 
-test("持续 4100406：默认返回 400 upstream_policy + content_filter，命中 policyRefusal 且不冷却账号、文案诚实", async () => {
+test("双通道持续 4100406：桥接 1 次 + 原生 2 槽各 1 次后返回 400 upstream_policy（无睡眠空转、不冷却账号）", async () => {
   const s = stubFetch(() => jsonResp(403, { code: 4100406, msg: "非法请求" }))
   try {
     const loader = await loaderHook({}, fastLoaderOptions)(async () => AUTH)
@@ -399,9 +399,9 @@ test("持续 4100406：默认返回 400 upstream_policy + content_filter，命�
     const raw = JSON.stringify(body)
     assert.equal(/临时限流窗口|quota|额度|用量|上限/i.test(raw), false, `不得再误报临时限流窗口或触发 failQuota：${raw}`)
     assert.match(body.error.message, /4100406/)
-    assert.match(body.error.message, /Observation/)
+    assert.match(body.error.message, /\/v1\/messages|模板桥接/)
     assert.match(body.error.message, /非密钥|不是密钥/)
-    assert.equal(s.calls.length, 1, "默认插件内 0 睡眠重试，只出网 1 次")
+    assert.equal(s.calls.length, 3, "通道 A 1 次 + 通道 B 两个内部槽各 1 次 = 3 次快速出网后返回 policyRefusal，不睡眠空转")
   } finally {
     s.restore()
   }
