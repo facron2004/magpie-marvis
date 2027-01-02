@@ -538,7 +538,7 @@ test("3 账号 failover 持续 403 时：总尝试封顶 7 次，且账号 2/3 �
     const saved = JSON.parse(readFileSync(evidencePath, "utf8"))
     assert.equal(saved.history.length, 1, "同一次 failover 短路应原地合并，不刷屏覆盖有效轨迹")
     assert.equal(saved.latest.requestedModel, "deepseek-v4-1-flash-261017-antidowngrade")
-    assert.equal(saved.latest.model, "main-auto")
+    assert.equal(saved.latest.model, "deepseek-v4-pro-external")
     assert.equal(saved.latest.budget.used, 9)
     assert.equal(saved.latest.budget.accountIndex, 3)
     assert.equal(saved.latest.budget.shortCircuitedAccounts, 2)

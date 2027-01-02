@@ -161,10 +161,10 @@ test("L5c 自愈：上游要求逐字 OFFICIAL_SYSTEM_PREFIX 且拒绝非空 too
     assert.ok(sseText.includes("data: [DONE]"))
 
     // 30m 按 (endpoint, canonicalModel) 粘性窗口校验：同桶下一轮 1 跳直达，跨桶不污染
-    const winSame = getFallbackWindowState(CHAT_URL, "main-auto")
+    const winSame = getFallbackWindowState(CHAT_URL, "deepseek-v4-pro-external")
     assert.ok(winSame.officialBridgeUntil > Date.now())
-    assert.equal(getFallbackWindowState(CHAT_URL, "qwen-memory-compression-int8").officialBridgeUntil, 0)
-    assert.equal(getFallbackWindowState(MESSAGES_URL, "main-auto").officialBridgeUntil, 0)
+    assert.equal(getFallbackWindowState(CHAT_URL, "main-auto").officialBridgeUntil, 0)
+    assert.equal(getFallbackWindowState(MESSAGES_URL, "deepseek-v4-pro-external").officialBridgeUntil, 0)
 
     const res2 = await loader.fetch(CHAT_URL, {
       method: "POST",

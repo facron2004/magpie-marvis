@@ -212,8 +212,8 @@ test("内部槽位 main-auto 本身仍被接受（兼容），但显示名不是
   }
 })
 
-test("TABLE 里 3 条槽位 / 显示名 / 旧下标全部放行（现存 3 个模型不许被闸掉）", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 3)
+test("TABLE 里 8 条槽位 / 显示名 / 旧下标全部放行（当前正常的 8 个模型不许被闸掉）", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 15)
   assert.equal(Object.keys(MODEL_ALIASES).length, 15)
 
   const cases = []
@@ -221,7 +221,7 @@ test("TABLE 里 3 条槽位 / 显示名 / 旧下标全部放行（现存 3 个�
     cases.push([slot, slot], [display, slot])
   }
   for (const [index, slot] of Object.entries(MODEL_ALIASES)) {
-    cases.push([index, "main-auto"], [slot, "main-auto"])
+    cases.push([index, slot])
   }
 
   for (const [model, expectedSlot] of cases) {
@@ -897,7 +897,7 @@ test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求�
 
 const CONTEXT_LIMIT_ERROR = { code: 3000100, msg: "max input token error" }
 
-test("main-auto 回 3000100 → 用 qwen-memory-compression-int8 重试一次，返回 200", async () => {
+test("main-auto 回 3000100 → 用 deepseek-v4-pro-external 重试一次，返回 200", async () => {
   let n = 0
   const s = stubFetch(() => {
     n += 1
@@ -909,7 +909,7 @@ test("main-auto 回 3000100 → 用 qwen-memory-compression-int8 重试一次，
     assert.equal(res.status, 200, "超限后必须由大上下文槽位接住")
     assert.equal(s.calls.length, 2, "只重试一次")
     assert.equal(JSON.parse(s.calls[0].init.body).model, "main-auto")
-    assert.equal(JSON.parse(s.calls[1].init.body).model, "qwen-memory-compression-int8")
+    assert.equal(JSON.parse(s.calls[1].init.body).model, "deepseek-v4-pro-external")
   } finally {
     s.restore()
   }
@@ -918,7 +918,7 @@ test("main-auto 回 3000100 → 用 qwen-memory-compression-int8 重试一次，
 test("非 main-auto 槽位回 3000100 → 不换模型，原样透出 400", async () => {
   const s = stubFetch(() => upstreamError(400, CONTEXT_LIMIT_ERROR))
   try {
-    const req = requestFor("qwen-memory-compression-int8")
+    const req = requestFor("hy3-preview-agent")
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 400)
     assert.equal(s.calls.length, 1, "用户明确选的槽位不能被偷偷换掉")

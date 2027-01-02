@@ -63,9 +63,7 @@ test("config() 未登录也声明了模型，且 modalities 是数组、tool_cal
   await plugin.config(cfg)
   const models = cfg.provider?.[_internal.PROVIDER]?.models
   assert.ok(models && Object.keys(models).length > 0, "config.models 不能为空（铁律 1）")
-  assert.equal(models["auto"]?.id, "auto", "config.models 必须以真实模型名为键")
-  assert.equal(models["auto"]?.apiId, "main-auto", "apiId 保留上游槽位名")
-  assert.equal(models["qwen-memory-compression-int8"]?.apiId, "qwen-memory-compression-int8")
+  assert.equal(models["deepseek-v4-1-flash-261017"]?.id, "deepseek-v4-1-flash-261017", "config.models 必须以真实模型名为键")
 
   for (const m of Object.values(models)) {
     assert.equal(typeof m.id, "string")
@@ -212,19 +210,19 @@ test("config() 合并：用户改过的值优先，插件只补缺", async () =>
   const { staticModels } = await import("../src/context.mjs")
   const defaults = staticModels()
 
-  // 用户把 auto 的上下文改成 2M，并删掉了 observation-compress-model
+  // 用户把 main-auto 的上下文改成 2M，并删掉了 hunyuan-turbos-vision
   const user = Object.fromEntries(
     Object.entries(defaults)
-      .filter(([id]) => id !== "observation-compress-model")
-      .map(([id, m]) => [id, id === "auto" ? { ...m, limit: { ...m.limit, context: 2_000_000 } } : m]),
+      .filter(([id]) => id !== "HY-Vision-2.0-instruct")
+      .map(([id, m]) => [id, id === "deepseek-v4-1-flash-261017" ? { ...m, limit: { ...m.limit, context: 2_000_000 } } : m]),
   )
 
   const merged = mergeModels(defaults, user)
-  const main = merged["auto"]
+  const main = merged["deepseek-v4-1-flash-261017"]
 
   assert.equal(main.limit.context, 2_000_000, "用户设的 2M 必须保留")
   assert.equal(typeof main.limit.output, "number", "用户没改的 output 不能被吃掉")
-  assert.ok(merged["observation-compress-model"], "默认表里有、用户没有的模型要追加回来")
+  assert.ok(merged["HY-Vision-2.0-instruct"], "默认表里有、用户没有的模型要追加回来")
 })
 
 test("config() 已有 provider 时不重置用户配置", async () => {
@@ -254,8 +252,8 @@ test("config() 已有 provider 时不重置用户配置", async () => {
   const p = cfg.provider.marvis
   assert.equal(p.name, "我改的名字", "provider 名不能被我覆盖")
   assert.equal(p.api, "https://custom.example.com/v1", "api 不能被我覆盖")
-  assert.equal(p.models["auto"].limit.context, 2_000_000, "上下文不能被我覆盖")
-  assert.equal(p.models["auto"].name, "我的 V4.1 Flash")
-  assert.equal(p.models["auto"].id, "auto")
-  assert.equal(p.models["auto"].apiId, "main-auto", "apiId 保留上游槽位名")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].limit.context, 2_000_000, "上下文不能被我覆盖")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].name, "我的 V4.1 Flash")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].id, "deepseek-v4-1-flash-261017")
+  assert.equal(p.models["deepseek-v4-1-flash-261017"].apiId, "main-auto", "apiId 保留上游槽位名")
 })

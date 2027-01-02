@@ -3,18 +3,6 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
-## 0.3.12 — 2027-01-02
-
-**修（逐槽位实测后清空模型表：41 个候选只剩 3 个槽位活着，模型列表只保留这 3 条）**
-
-- 逐槽位直打 `/v1/messages`（2027-01-02）：只有 `main-auto`、`qwen-memory-compression-int8`、`observation-compress-model` 返回 200；其余 38 个槽位要么 400 `4130001`（无效模型id，含 claude / gpt / glm / kimi / 旧显示名），要么 500 `5104002`（后端已下线，含 DeepSeek / 混元 Hy4 / HY-Vision / qwen3-vision / hy3 / deepseek-v3.2 / grounder 等）
-- `src/context.mjs` 模型表 15 条 → 3 条：`auto`（槽位 `main-auto`，带 low/high/max 三挡）、`qwen-memory-compression-int8`（实测最稳：纯文本、工具 3/3、识图、无 reasoning）、`observation-compress-model`（带 reasoning、识图；工具偶发只回文本）；`DEFAULT_MODEL` 仍是 `main-auto`
-- 旧名字兼容：`MODEL_ALIASES` 锁死 0.3.11 的 15 条数字下标顺序（不从新表派生，避免 `marvis/8` 静默错位），旧槽位名 / 旧显示名 / 历史别名经 `LEGACY_DISPLAY_ALIASES` 统一归到 `main-auto`；`claude-*` / `gpt-5.4` / `kimi` / `glm-*` 等 denylist 条目仍保持本地 404
-- `src/hooks/config.mjs`：旧 15 条配置（对象或数组形态）迁移时折叠成 `auto` 一条且用默认能力（不被 32k / 无工具的老条目覆盖），同一条模型才保留用户改过的字段；`mergeModels` 幂等
-- `src/hooks/loader.mjs`：3000100 上下文超限重试的第二落点从已下线的 `deepseek-v4-pro-external` 改为 `qwen-memory-compression-int8`
-- `scripts/probe-served-model.mjs`：账号过滤同时匹配 `marvis` 与 `marvis#*`；`main-auto` 无固定期望模型（只读路由头 `marvis-routed-model`）
-- 回归：`model-alias` / `model-catalog-support` / `legacy-model-config` / `mount` / `image-input` / `loader-model-support` / `loader-403-*` / `v1-messages-fallback` 同步；全量 321 项（311 过、4 skip、6 失败为 Windows 下 forbidden-evidence-hardening 既有基线）
-
 ## 0.3.11 — 2027-01-02
 
 **修（2027-01-01 20:10 起上游 `/v1/chat/completions` 对本地直连全量 4100406：改打同网关 `/v1/messages`，原生 tools + 活槽兜底）**
