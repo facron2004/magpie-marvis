@@ -68,8 +68,8 @@ test("denylist 条目不会被静默改写成 main-auto 或其他真实模型", 
   const merged = mergeModels(defaults, user)
   // 不能凭空多出一个指向 main-auto 的伪造条目
   assert.equal(Object.keys(merged).includes("kimi-k2.5"), false)
-  // main-auto 的真实显示名那条只能是默认自带的，不能被当成 kimi 的替身多出来
-  assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto")
+  // main-auto 的显示名那条只能是默认自带的，不能被当成 kimi 的替身多出来
+  assert.equal(merged["marvis-auto"].apiId, "main-auto")
   assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
 })
 
@@ -105,13 +105,13 @@ test("真实显示名保留：默认合并后 key、id、name 三者一致且是
     assert.notEqual(model.name, "main-auto", "name 不能是内部槽位名 main-auto")
   }
   assert.equal(
-    merged["deepseek-v4-1-flash-261017"].apiId,
+    merged["marvis-auto"].apiId,
     "main-auto",
     "apiId 才允许是上游槽位名 main-auto",
   )
 })
 
-test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto，用户字段优先", () => {
+test("旧槽位名 main-auto 归一成包装显示名，apiId 保留 main-auto，用户字段优先", () => {
   const user = {
     "main-auto": {
       id: "main-auto",
@@ -121,10 +121,10 @@ test("旧槽位名 main-auto 归一成真实显示名，apiId 保留 main-auto�
   }
   const merged = mergeModels(defaults, user)
   assert.equal(merged["main-auto"], undefined, "不能以 main-auto 作为模型键")
-  const model = merged["deepseek-v4-1-flash-261017"]
-  assert.ok(model, "main-auto 必须归一成 deepseek-v4-1-flash-261017")
-  assert.equal(model.id, "deepseek-v4-1-flash-261017")
-  assert.equal(model.name, "deepseek-v4-1-flash-261017", "name 不能显示成槽位名 main-auto")
+  const model = merged["marvis-auto"]
+  assert.ok(model, "main-auto 必须归一成 marvis-auto")
+  assert.equal(model.id, "marvis-auto")
+  assert.equal(model.name, "marvis-auto", "name 不能显示成槽位名 main-auto")
   assert.equal(model.apiId, "main-auto", "apiId 保留上游槽位名")
   assert.equal(model.limit.context, 2_000_000, "用户改过的 context 必须保留")
   assert.equal(typeof model.limit.output, "number", "用户没改的 output 不能被吃掉")
@@ -135,8 +135,8 @@ test("用户自定义 name 保留，不会被改回默认显示名", () => {
     "deepseek-v4-1-flash-261017": { id: "deepseek-v4-1-flash-261017", name: "我的 V4.1 Flash" },
   }
   const merged = mergeModels(defaults, user)
-  assert.equal(merged["deepseek-v4-1-flash-261017"].name, "我的 V4.1 Flash")
-  assert.equal(merged["deepseek-v4-1-flash-261017"].id, "deepseek-v4-1-flash-261017")
+  assert.equal(merged["marvis-auto"].name, "我的 V4.1 Flash")
+  assert.equal(merged["marvis-auto"].id, "marvis-auto")
 })
 
 // ── 3. staticModels() / providerModels() 可见面不含 main-auto ─────
@@ -183,16 +183,16 @@ test("旧数字下标对象键归一成真实显示名（旧路由不回归）",
     "输出不应残留纯数字键",
   )
   assert.deepEqual(Object.keys(merged).sort(), defaultKeys)
-  assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto")
-  assert.equal(merged["HY-Vision-2.0-instruct"].apiId, "hunyuan-turbos-vision")
+  assert.equal(merged["marvis-auto"].apiId, "main-auto")
+  assert.equal(merged["marvis-vision"].apiId, "hunyuan-turbos-vision")
 })
 
 test("canonicalModelId / displayModelId 的数字与槽位映射不回归", () => {
   assert.equal(canonicalModelId("0"), "main-auto")
   assert.equal(canonicalModelId("7"), "hunyuan-turbos-vision")
   assert.equal(canonicalModelId("deepseek-v4-1-flash-261017"), "main-auto")
-  assert.equal(displayModelId("main-auto"), "deepseek-v4-1-flash-261017")
-  assert.equal(displayModelId("deepseek-v4-1-flash-261017"), "deepseek-v4-1-flash-261017")
+  assert.equal(displayModelId("main-auto"), "marvis-auto")
+  assert.equal(displayModelId(canonicalModelId("deepseek-v4-1-flash-261017")), "marvis-auto")
 })
 
 // ── 推理挡位：metadata 必须声明，否则 DSH / Codex 的选择器会缺项 ──────────
@@ -204,7 +204,7 @@ test("canonicalModelId / displayModelId 的数字与槽位映射不回归", () =
 // 直打上游实测：low / high / max 三挡都 200，且推理 token 随挡位递增。
 
 test("DeepSeek 两条 4.1f 条目声明 low/high/max 三挡（config 形状）", () => {
-  for (const name of ["deepseek-v4-1-flash-261017", "deepseek-v4-1-flash-261017-antidowngrade"]) {
+  for (const name of ["marvis-auto", "marvis-core"]) {
     const model = defaults[name]
     assert.ok(model, `缺少模型：${name}`)
     assert.deepEqual(Object.keys(model.variants).sort(), ["high", "low", "max"])
@@ -216,14 +216,14 @@ test("DeepSeek 两条 4.1f 条目声明 low/high/max 三挡（config 形状）",
 
 test("DeepSeek 两条 4.1f 条目在 provider.models 里也带 variants（Codex 目录来源）", () => {
   const models = providerModels()
-  for (const name of ["deepseek-v4-1-flash-261017", "deepseek-v4-1-flash-261017-antidowngrade"]) {
+  for (const name of ["marvis-auto", "marvis-core"]) {
     assert.deepEqual(Object.keys(models[name].variants).sort(), ["high", "low", "max"])
   }
 })
 
 test("非推理模型不凭空声明 variants", () => {
-  assert.equal(defaults["HY-Vision-2.0-instruct"].variants, undefined)
-  assert.equal(providerModels()["HY-Vision-2.0-instruct"].variants, undefined)
+  assert.equal(defaults["marvis-vision"].variants, undefined)
+  assert.equal(providerModels()["marvis-vision"].variants, undefined)
 })
 
 // ─────────────────────────────────────────────────────────────

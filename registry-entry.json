@@ -5,7 +5,7 @@
     "marvis"
   ],
   "summary": {
-    "en": "The auto-routed DeepSeek V4.1 Flash 1017, DeepSeek V4 Flash (volcengine), Hy4, Hy4 Flash, HY-Vision 2.0 instruct and Qwen3 vision models behind Tencent Marvis, called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
-    "zh": "把腾讯 Marvis 背后的自动路由、DeepSeek V4.1 Flash 1017、DeepSeek V4 Flash（volcengine）、Hy4、Hy4 Flash、HY-Vision 2.0 instruct、Qwen3 vision 接进 magpie，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
+    "en": "Tencent Marvis models — auto routing plus Marvis Pro, Max, Ultra, Fast, Flash and Vision — called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
+    "zh": "把腾讯 Marvis 的 auto 自动路由与 Marvis Pro / Max / Ultra / Fast / Flash / Vision 等模型接进 magpie，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
   }
 }

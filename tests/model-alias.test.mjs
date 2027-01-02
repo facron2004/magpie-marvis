@@ -44,7 +44,8 @@ test("两条 4.1f 条目并存，但归一到不同槽位", () => {
     canonicalModelId("deepseek-v4-1-flash-261017-antidowngrade"),
     "两条条目不能塌成同一个槽位（塌了就不是替代路由了）",
   )
-  assert.equal(displayModelId("deepseek-v4-pro-external"), "deepseek-v4-1-flash-261017-antidowngrade")
+  assert.equal(displayModelId("deepseek-v4-pro-external"), "marvis-core")
+  assert.equal(displayModelId("deepseek-v4-pro-external"), DISPLAY_BY_SLOT["deepseek-v4-pro-external"])
 })
 
 test("0.2.23/0.2.24 的中文后缀显示名仍能归一（改名不打断已有路由）", () => {
@@ -55,5 +56,12 @@ test("模型显示名必须是纯 ASCII —— 非 ASCII 会让部分客户端�
   // issue #15：显示名带全角括号与空格时，VS Code Copilot 选它会一直停在回复中，DSH 下正常。
   for (const [slot, name] of Object.entries(DISPLAY_BY_SLOT)) {
     assert.match(name, /^[\x20-\x7e]+$/, `槽位 ${slot} 的显示名含非 ASCII 字符：${name}`)
+  }
+})
+
+test("模型显示名统一包装为 marvis-*，不直接暴露上游模型名", () => {
+  for (const [slot, name] of Object.entries(DISPLAY_BY_SLOT)) {
+    assert.match(name, /^marvis-[a-z0-9-]+$/, `槽位 ${slot} 的显示名要用包装名：${name}`)
+    assert.doesNotMatch(name, /deepseek|hy[34]|hunyuan|qwen|claude|gpt/i, `槽位 ${slot} 的显示名暴露了上游模型名：${name}`)
   }
 })

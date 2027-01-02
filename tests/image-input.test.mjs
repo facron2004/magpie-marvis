@@ -25,7 +25,7 @@ const AUTH = Object.freeze({
 })
 
 test("main-auto 在 config 与 provider.models 两种形状里都声明可收图", () => {
-  const id = "deepseek-v4-1-flash-261017"
+  const id = "marvis-auto"
   const staticModel = staticModels()[id]
   assert.equal(staticModel.apiId, "main-auto")
   assert.equal(staticModel.attachment, true)

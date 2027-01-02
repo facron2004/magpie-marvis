@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.14 — 2027-01-02
+
+**改（模型显示名统一包装为 `marvis-*`，不再直接暴露上游模型名）**
+
+- `src/context.mjs`：15 条模型的显示名从上游模型名改为包装名（`marvis-auto` / `marvis-pro` / `marvis-max` / `marvis-ultra` / `marvis-fast` / `marvis-flash` / `marvis-flash-lite` / `marvis-core` / `marvis-classic` / `marvis-lite` / `marvis-vision` / `marvis-vision-lite` / `marvis-legacy-1..3`），发出去的上游槽位名（`apiId`）不变
+- 旧显示名（`hy4`、`hy4-flash`、`HY-Vision-2.0-instruct`、`qwen3-vision`、`DeepSeek V4.1 Flash 1214` 等）全部保留在 `LEGACY_DISPLAY_ALIASES` 里归一成槽位，旧路由 / 旧配置升级后继续可用；`expectedServedModel` 改读独立的 `SERVED_BY_SLOT` 映射
+- README、`registry-entry.json`、`package.json` 的模型介绍改用包装名；测试同步断言新显示名（219 项：215 过、4 skip、0 失败）
+
 ## 0.3.13 — 2027-01-02
 
 **修（上游 `/v1/chat/completions` 真实模型复活：`system="Hello"` + 文本工具桥接，恢复 DeepSeek V4.1 Flash / Hy4 等真实槽位）**
