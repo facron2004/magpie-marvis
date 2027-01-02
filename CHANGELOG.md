@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.24 — 2027-01-02
+
+**修（原生通道响应 `model` 如实标为实际内部槽名，Magpie 用量页 `served` 不再显示 `"default"`；清理源码中的字面 NUL 字节让文件保持纯文本 diff）**
+
+- `src/hooks/loader.mjs` + `src/marvis/messages-lane.mjs`：原生 `/v1/messages` 内部槽上游响应体固定写 `"model":"default"`，导致 Magpie `usageSniffer` 读到的 `served` 是 `"default"`。现非流式 JSON 与流式 SSE `data` 帧统一把 `model` 改写为真实槽位名（`qwen-memory-compression-int8` / `observation-compress-model`；SSE 按行缓冲处理跨分片切开、零整段延迟，`[DONE]` 补齐逻辑保持不变），Magpie 用量/路由页的 `served` 与回退关系如实可见；`X-Magpie-Sent-Model` 仍同步写入（Magpie 记 Wire 并摘除）
+- `src/marvis/messages-lane.mjs` 去重 key 分隔符由字面 U+0000 字节改为源码转义 `"\u0000"`（值完全一致，消除 git 把该文件判为 `Bin` 的情况）
+- 测试：`tests/messages-native-lane.test.mjs` 更新 `model` 断言并新增跨分片 `model:"default"` 改写用例；全量 328 项（324 过、4 skip、0 失败），`check.mjs` 42/42
+
 ## 0.3.23 — 2027-01-02
 
 **修（上游 21:25「第五波」把 `/v1/chat/completions` 全形状封禁导致桥接后仍 4100406：新增 `/v1/messages` 原生 tools 内部槽通道，与文本桥接自适应双通道互切 + 超长上下文触发压缩语义）**
