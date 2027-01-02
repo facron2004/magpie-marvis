@@ -47,6 +47,32 @@ const CONTEXT_LIMIT = /3000100|max input token/i
 /** 403 内容过滤的响应指纹（「非法请求」/ permission_error） */
 const CONTENT_FILTER_TEXT = /非法请求|permission_error/i
 
+/** 请求形状已按 Hello + 无 tools 桥接后仍返回 4100406：实测是账号级限流/临时风控（连 hi 也回它），不是内容审查 */
+const RATE_4100406_DEFAULT_DELAYS_MS = Object.freeze([1500, 4000])
+/** 建连阶段 socket 被重置（ECONNRESET 等、尚未收到任何响应字节）的安全重试间隔 */
+const NETWORK_RETRY_DEFAULT_DELAYS_MS = Object.freeze([400, 1200])
+
+const RATE_LIMIT_4100406_HINT =
+  "腾讯 Marvis 上游临时限流（rate limit / 频率限制，上游返回 4100406）：请求频率暂时过高，" +
+  "插件已自动换新 uskey 退避重试仍被限流，请按 Retry-After 稍后重试；账号登录态正常，不是密钥问题。"
+
+function isUpstream4100406(text) {
+  const s = String(text ?? "")
+  if (/"code"\s*:\s*"?4100406"?/.test(s) || /\b4100406\b/.test(s)) return true
+  return /非法请求/.test(s) && !/permission_error/i.test(s)
+}
+
+function isTransientNetworkError(err) {
+  if (err instanceof HeaderUnavailable) return false
+  const parts = [
+    err?.message,
+    err?.code,
+    err?.cause?.message,
+    err?.cause?.code,
+  ].filter(Boolean).map(String)
+  return /ECONNRESET|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ETIMEDOUT|socket connection was closed|fetch failed/i.test(parts.join(" "))
+}
+
 /**
  * 主槽位吃不下时的第二落点：`deepseek-v4-pro-external`（卡片上的 `-antidowngrade`）。
  * 只换模型槽位重发一次，不改调用方给的其他任何参数。
@@ -72,8 +98,8 @@ const CONTENT_FILTER_HINT =
 /** 请求头构造失败（uskey 现签）—— 与「连不上上游」不是一类故障，别混成同一个 503 */
 class HeaderUnavailable extends Error {}
 
-function errorResponse(status, code, message, headers = {}) {
-  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message } }), {
+function errorResponse(status, code, message, headers = {}, type = "upstream_error") {
+  return new Response(JSON.stringify({ error: { type, code, message } }), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -439,6 +465,13 @@ export function loaderHook(input, options = {}) {
       return {}
     }
     const upstream = upstreamSettings()
+    const sleepFn = typeof options.sleep === "function" ? options.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const networkRetryDelays = Array.isArray(options.networkRetryDelaysMs)
+      ? options.networkRetryDelaysMs
+      : NETWORK_RETRY_DEFAULT_DELAYS_MS
+    const rateLimitRetryDelays = Array.isArray(options.rateLimitRetryDelaysMs)
+      ? options.rateLimitRetryDelaysMs
+      : RATE_4100406_DEFAULT_DELAYS_MS
 
     return {
       baseURL: upstream.baseURL,
@@ -462,13 +495,15 @@ export function loaderHook(input, options = {}) {
         let bridgedUpfront = false
         /** @type {Set<string> | undefined} */
         let upfrontBridgeToolNames
+        /** @type {any[] | undefined} */
+        let upfrontBridgeTools
 
         /**
          * 发一次上游请求。**每次都重新签 uskey** —— 它是一次性的：
          * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
          * 看起来像另一个故障，排查时会被带偏。
          */
-        const callUpstream = async (payload) => {
+        const callUpstreamOnce = async (payload) => {
           let headers
           let requestBody = payload
           const modelOverride = upstream.enabled ? upstream.model : ""
@@ -545,6 +580,22 @@ export function loaderHook(input, options = {}) {
           }
           const requestUrl = upstream.enabled ? upstreamRequestUrl(upstream.baseURL, url) : url
           return fetch(requestUrl, { ...init, body: requestBody, headers: merged })
+        }
+
+        /**
+         * 带建连阶段网络重试的出网：ECONNRESET / socket 被关闭发生在收到响应头之前，
+         * 重新签 uskey 重发不会重复执行已下发的流；超过次数仍失败才抛给上层回 503。
+         */
+        const callUpstream = async (payload) => {
+          for (let attemptNo = 0; ; attemptNo += 1) {
+            try {
+              return await callUpstreamOnce(payload)
+            } catch (err) {
+              if (attemptNo >= networkRetryDelays.length || !isTransientNetworkError(err)) throw err
+              const delay = Number(networkRetryDelays[attemptNo]) || 0
+              if (delay > 0) await sleepFn(delay)
+            }
+          }
         }
 
         /** 上游非流式回 text/plain（JSON）、流式回 text/event-stream —— 按请求 stream 标志归一 content-type */
@@ -633,6 +684,7 @@ export function loaderHook(input, options = {}) {
                   if (bridgeRes.bridgedTools) {
                     bridgedUpfront = true
                     upfrontBridgeToolNames = bridgeRes.allowedToolNames
+                    upfrontBridgeTools = bridgeRes.bridgeToolDefs
                   }
                 }
               }
@@ -660,7 +712,20 @@ export function loaderHook(input, options = {}) {
               /* 非 JSON 用 0 */
             }
           }
-          return { format: "xml", maxTokens, retry: () => callUpstream(payload) }
+          return {
+            format: "xml",
+            tools: upfrontBridgeTools,
+            maxTokens,
+            cleanMalformedToolText: true,
+            retry: () => callUpstream(payload),
+          }
+        }
+        const respondOk = (okRes) => {
+          const streamed = normalizeStreaming(okRes)
+          if (bridgedUpfront) {
+            return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(body))
+          }
+          return streamed
         }
 
         /**
@@ -702,13 +767,7 @@ export function loaderHook(input, options = {}) {
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
-        if (response.ok) {
-          const streamed = normalizeStreaming(response)
-          if (bridgedUpfront) {
-            return unwrapBridgedResponse(streamed, upfrontBridgeToolNames, bridgeOptionsFor(body))
-          }
-          return streamed
-        }
+        if (response.ok) return respondOk(response)
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
         let text = ""
@@ -726,6 +785,49 @@ export function loaderHook(input, options = {}) {
         }
         if (!upstream.enabled && RISK_BLOCK.test(text)) {
           return riskBlockedResponse(text, creds)
+        }
+        // 4100406「非法请求」在 Hello + 无 tools 桥接形状下实测为上游临时限流/风控（分钟级窗口）。
+        // 先插件内退避重试吸收短时抖动（每次重签 uskey）；仍受限则回 429 + Retry-After，
+        // 让 Magpie 按 failRate / busy 等待与切换，而不是误报 403 content_filtered 直接打死本轮。
+        if (!upstream.enabled && response.status === 403 && isUpstream4100406(text)) {
+          for (const rawDelay of rateLimitRetryDelays) {
+            const delay = Number(rawDelay) || 0
+            if (delay > 0) await sleepFn(delay)
+            let nextRes = null
+            try {
+              nextRes = await callUpstream(body)
+            } catch {
+              nextRes = null
+            }
+            if (!nextRes) continue
+            if (nextRes.ok) return respondOk(nextRes)
+            let nextText = ""
+            try {
+              nextText = await nextRes.clone().text()
+            } catch {
+              nextText = ""
+            }
+            response = nextRes
+            text = nextText
+            if (AUTH_EXPIRED.test(text) || response.status === 401) {
+              return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
+                "X-Magpie-Sign-In": "expired",
+              })
+            }
+            if (RISK_BLOCK.test(text)) {
+              return riskBlockedResponse(text, creds)
+            }
+            if (!(response.status === 403 && isUpstream4100406(text))) break
+          }
+          if (response.status === 403 && isUpstream4100406(text)) {
+            return errorResponse(
+              429,
+              "rate_limit_exceeded",
+              RATE_LIMIT_4100406_HINT,
+              { "Retry-After": "20" },
+              "rate_limit_error",
+            )
+          }
         }
         // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
         // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。

@@ -16,8 +16,8 @@
 - **免 key 登录** —— QQ / 微信 扫码授权，也能直接从本机 Marvis 客户端导入
 - **可读模型名** —— 模型列表直接用可读模型名（如 `Hy 4.1 Flash`、`Deepseek V4.1 Flash 1214`），不带 `marvis-` 前缀；上游槽位照旧按真实 id 路由
 - **思考三挡** —— `reasoning_effort` 支持 low / high / max，`reasoning_content` 原样透出
-- **工具调用 + 识图** —— 2027-01-02 起上游 `/v1/chat/completions` 按请求形状校验：`system` 只放行字面量 `Hello`（或完整官方模板），任何非空 `tools` 字段一律 403 `4100406`。插件出网前统一走文本桥接：`system` 固定 `Hello`，你的 system 文本与完整工具目录折进首条 user 消息，历史 `tool_calls` / `tool` 结果摊平成文本；响应里的 `<tool_call>` 还原成标准 `tool_calls`——兼容约定 JSON、`<tool_call name="…">` 命名标签、`<parameter>`、DSML 变体、未闭合块与只有开标签的残片，调用不丢、标记不漏进正文。满足形状后各真实模型槽位都恢复 200，流式逐片透传
-- **偶发回复自动重问** —— 上游只回 reasoning 就 stop（空回复）或过早以 `length` 截断时，桥接层用同一请求自动重问（保留已下发 reasoning、只发一次 finish），不用手动重试；重问失败仍按原样透出
+- **工具调用 + 识图** —— 上游 `/v1/chat/completions` 只放行 `system="Hello"` 且拒绝非空 `tools`，插件统一走文本桥接并在响应侧还原标准 `tool_calls`：兼容 `<tool_call>`（JSON 或命名标签）、`<parameter>`、DSML（`<calls>` 内多个 `<invoke>` 逐个独立解析、不合并参数、不丢调用）、裸 `<invoke>`、`[Tool Call: 工具名]`、未闭合/残片；自动拆开模型多包的 `{"arguments":…}` 套娃参数（并清洗出站历史里的旧坏参数防止模型越学越歪）、与原生 `tool_calls` 合并去重，正文不残留工具调用标签
+- **反代稳定性（自动重问 + 限流退避 + 断线重连）** —— 上游只回 reasoning 的空回复、过早 `length` 截断、无法解析的坏工具调用块都会自动重问（每次重签 uskey）；`ECONNRESET` 等建连断线自动换新 uskey 重试；桥接形状正确仍回 `4100406`（账号级临时限流）先退避重试、再回标准 `429 + Retry-After` 交给 Magpie 冷却/切换，不误报成内容审查拦截
 - **system 提示词可用** —— 调用方的 system / developer 文本会原样保留并折进首条 user 消息（上游只认 `system="Hello"`），不再需要官方 Marvis 模板前缀
 - **额度条准确** —— 读 `/v3/marvis_get_wallet` 的四个字段，空号就显示空
 - **多账号** —— 每个账号独立额度，额度耗尽按路由策略切号；同一客户端设备只保留一个有效登录态（见下方登录说明）
@@ -96,7 +96,7 @@ magpie plugin list
 
 **微信登录用的是谁的 appid？** 官方客户端自带的公开值，已内置。要换设 `MARVIS_WX_APP_ID`。
 
-**为什么上游一直 403 / 4100406？** 2027-01-02 起 `/v1/chat/completions` 只接受 `system` 为字面量 `Hello`（或完整官方模板）且不能带非空 `tools` 字段；插件已自动改成 Hello 文本桥接，无需手动处理。若仍失败，多半是上游规则又变了，带上 system 首行与工具数量到 QQ 群 451129479 反馈。
+**为什么还会遇到 403 / 4100406？** 分两种：① 请求形状不符——`/v1/chat/completions` 只放行 `system="Hello"` 且不能带非空 `tools`，插件已自动做 Hello 文本桥接，正常请求不会因此 403；② 满足形状后上游仍回 `4100406 非法请求`——实测这是账号级临时限流/风控窗口（连 `"hi"` 都会回它，持续数分钟），插件会先自动换 uskey 退避重试，仍受限则回标准 `429 + Retry-After` 由 Magpie 冷却等待，请稍后再试或让路由组临时切到其他模型（这不是密钥失效，也不是内容违规）。
 
 ## 参考源
 
